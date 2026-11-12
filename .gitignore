@@ -32,6 +32,6 @@ infra/terraform/.terraform/
 infra/terraform/*.tfstate
 infra/terraform/*.tfstate.*
 
-# Project Data
-project_data/*
-!project_data/.gitkeep
+# Project Data: markdown intent files are versioned; only local DB artifacts are ignored
+project_data/*.db
+project_data/**/*.db
