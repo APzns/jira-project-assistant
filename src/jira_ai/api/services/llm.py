@@ -350,13 +350,40 @@ def _is_safe(sql: str) -> bool:
     banned = [
         "insert", "update", "delete", "drop", "alter", "truncate", "create",
         "grant", "revoke", "execute", "copy", "into outfile", "into dumpfile",
-        "pg_read_file", "pg_ls_dir", "pg_sleep", "dblink"
+        "pg_read_file", "pg_ls_dir", "pg_sleep", "dblink",
+        "set_config", "current_setting", "lo_import", "lo_export",
     ]
     for b in banned:
         if re.search(rf"\b{b}\b", lowered):
             return False
 
+    # Block any Postgres system function/catalog access (pg_*, lo_*): server-side
+    # file/admin functions must never be reachable from generated SQL.
+    if re.search(r"\bpg_\w+", lowered) or re.search(r"\blo_\w+", lowered):
+        return False
+
+    # SELECT ... FOR UPDATE/SHARE takes row locks even in read paths.
+    if re.search(r"\bfor\s+(update|share|no\s+key\s+update|key\s+share)\b", lowered):
+        return False
+
     return True
+
+
+SQL_STATEMENT_TIMEOUT_MS = 5000
+
+
+def _apply_readonly_guards(db) -> None:
+    """Force the current transaction read-only with a statement timeout.
+
+    On PostgreSQL this fails CLOSED: if the guards cannot be applied, the exception
+    propagates and the query is not executed. SQLite (local dev/tests) has no
+    equivalent statements, so it is skipped.
+    """
+    dialect = db.get_bind().dialect.name
+    if dialect != "postgresql":
+        return
+    db.execute(text("SET LOCAL TRANSACTION READ ONLY"))
+    db.execute(text(f"SET LOCAL statement_timeout = {int(SQL_STATEMENT_TIMEOUT_MS)}"))
 
 
 def _detect_project(question: str, project_key: str | None = None) -> tuple[str | None, dict | None]:
@@ -956,10 +983,7 @@ Remember: Only answer the question based on the provided data context and tools.
                     tool_result = {"error": "Generated query was not a safe read-only SELECT."}
                 else:
                     try:
-                        try:
-                            db.execute(text("SET LOCAL TRANSACTION READ ONLY"))
-                        except Exception:
-                            pass
+                        _apply_readonly_guards(db)
                         sql = _sanitize_sql_for_dialect(sql, db)
                         result = db.execute(text(sql))
                         cols = list(result.keys())
@@ -1574,10 +1598,7 @@ Remember: Only answer the question based on the provided data context and tools.
                     tool_result = {"error": "Generated query was not a safe read-only SELECT."}
                 else:
                     try:
-                        try:
-                            db.execute(text("SET LOCAL TRANSACTION READ ONLY"))
-                        except Exception:
-                            pass
+                        _apply_readonly_guards(db)
                         sql = _sanitize_sql_for_dialect(sql, db)
                         result = db.execute(text(sql))
                         cols = list(result.keys())

@@ -17,6 +17,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy the application code.
 COPY src/ ./src/
+COPY alembic.ini ./alembic.ini
+COPY migrations/ ./migrations/
 COPY frontend/ ./frontend/
 COPY project_data/ ./project_data/
 COPY .agents/ ./.agents/
