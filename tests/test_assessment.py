@@ -114,6 +114,45 @@ class TestAssessmentService(unittest.TestCase):
         future = next(m for m in res["milestones"] if m["name"] == "v2.0.0-future")
         self.assertIn("51 days remaining until release (2026-12-31)", future["assessment"])
 
+    def test_get_instant_assessment_never_calls_llm(self):
+        from unittest.mock import patch
+
+        with patch("src.jira_ai.api.services.assessment.engine._call_gemini_assessment") as mock_llm:
+            res = assessment.get_instant_assessment(self.session, mode="synthetic", project_key="CHK")
+            mock_llm.assert_not_called()
+            self.assertIn("overall_status", res)
+            self.assertIn("metrics", res)
+
+    def test_assess_compacts_metrics_in_prompt_without_mutating_output(self):
+        from unittest.mock import patch
+
+        sample_metrics = _synthetic_metrics()
+        sample_metrics["progress_issues"] = [{"key": "HRZ-999", "summary": "Should not bloat prompt"}]
+        sample_metrics["status_breakdown"] = [{"fixversion": "v1", "total": 10}]
+        sample_metrics["delayed_by_fixversion"] = {
+            "released": [{"fix_version": "v1", "delayed_count": 1, "issues": [{"key": "HRZ-888"}]}],
+            "unreleased": [],
+        }
+
+        captured_prompts = []
+
+        def fake_llm(prompt):
+            captured_prompts.append(prompt)
+            return None
+
+        with patch("src.jira_ai.api.services.assessment.engine._compute_metrics", return_value=sample_metrics), \
+             patch("src.jira_ai.api.services.assessment.engine._call_gemini_assessment", side_effect=fake_llm):
+            res = assessment.assess(self.session, mode="real", project_key="ALL", use_llm=True)
+
+        self.assertEqual(len(captured_prompts), 1)
+        prompt = captured_prompts[0]
+        self.assertNotIn("HRZ-999", prompt)
+        self.assertNotIn("HRZ-888", prompt)
+        self.assertNotIn('"status_breakdown"', prompt)
+        # Returned metrics must remain intact for dashboard charts/tables
+        self.assertEqual(res["metrics"]["progress_issues"][0]["key"], "HRZ-999")
+        self.assertEqual(res["metrics"]["delayed_by_fixversion"]["released"][0]["issues"][0]["key"], "HRZ-888")
+
 
 if __name__ == "__main__":
     unittest.main()

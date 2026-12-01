@@ -30,6 +30,40 @@ def _pick(d: dict, *keys, default=0):
     return default
 
 
+def compact_metrics(snapshot: dict) -> dict:
+    """Return a non-mutating copy of metrics stripped of large raw-issue lists for LLM prompts."""
+    if not snapshot:
+        return {}
+    compact = snapshot.copy()
+    compact.pop("progress_issues", None)
+    compact.pop("status_breakdown", None)
+
+    if isinstance(compact.get("dependency_conflict_items"), list):
+        compact["dependency_conflict_items"] = compact["dependency_conflict_items"][:15]
+    if isinstance(compact.get("dependency_conflicts"), dict):
+        dc = compact["dependency_conflicts"].copy()
+        if isinstance(dc.get("items"), list):
+            dc["items"] = dc["items"][:15]
+        compact["dependency_conflicts"] = dc
+
+    delayed = compact.get("delayed_by_fixversion")
+    if isinstance(delayed, list):
+        compact["delayed_by_fixversion"] = [
+            {k: v for k, v in fv.items() if k != "issues"} if isinstance(fv, dict) else fv
+            for fv in delayed
+        ]
+    elif isinstance(delayed, dict):
+        compact["delayed_by_fixversion"] = {
+            bucket: [
+                {k: v for k, v in fv.items() if k != "issues"} if isinstance(fv, dict) else fv
+                for fv in items
+            ] if isinstance(items, list) else items
+            for bucket, items in delayed.items()
+        }
+
+    return compact
+
+
 def _normalize_sprint_progress(rows: list[dict]) -> list[dict]:
     """Coerce any sprint_progress list (real or synthetic) into the canonical schema."""
     out = []

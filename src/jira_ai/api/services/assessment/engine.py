@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from src.jira_ai.api.services.assessment.context import (
     _compute_metrics,
     _synthetic_metrics,
+    compact_metrics,
 )
 from src.jira_ai.api.services.assessment.evaluators import (
     _build_monte_carlo,
@@ -81,8 +82,7 @@ def get_instant_assessment(db, mode: str = "real", project_key: str | None = Non
     if cached is not None:
         return cached
 
-    cache_id = _get_cache_id(mode, project_key)
-    return assess(db, mode=mode, project_key=project_key)
+    return assess(db, mode=mode, project_key=project_key, use_llm=False)
 
 
 def warmup_assessment_cache(db, mode: str = "real", force: bool = False) -> list[str]:
@@ -117,7 +117,7 @@ def warmup_assessment_cache(db, mode: str = "real", force: bool = False) -> list
     return warmed
 
 
-def assess(db, mode: str = "real", project_key: str | None = None) -> dict:
+def assess(db, mode: str = "real", project_key: str | None = None, use_llm: bool = True) -> dict:
     """Generate or refresh program-status assessment for a specific project or the global portfolio."""
     cache_id = _get_cache_id(mode, project_key)
     if mode == "synthetic":
@@ -126,15 +126,17 @@ def assess(db, mode: str = "real", project_key: str | None = None) -> dict:
     else:
         metrics = _compute_metrics(db, project_key=project_key)
 
-    lenses = _load_risk_lenses(project_key)
-    context = load_project_context(project_key)
+    assessment = None
+    if use_llm:
+        lenses = _load_risk_lenses(project_key)
+        context = load_project_context(project_key)
 
-    today_str = datetime.now(UTC).strftime('%Y-%m-%d')
-    project_header = f"Project Scope: {project_key.upper()}" if project_key and project_key.upper() not in ("ALL", "GLOBAL") else "Project Scope: ALL (Global Portfolio / All Projects)"
+        today_str = datetime.now(UTC).strftime('%Y-%m-%d')
+        project_header = f"Project Scope: {project_key.upper()}" if project_key and project_key.upper() not in ("ALL", "GLOBAL") else "Project Scope: ALL (Global Portfolio / All Projects)"
 
-    project_milestone = metrics.get('project_milestone')
-    if project_milestone:
-        milestone_instructions = f"""4. For the project-deadline lens, the final milestone is '{project_milestone}'
+        project_milestone = metrics.get('project_milestone')
+        if project_milestone:
+            milestone_instructions = f"""4. For the project-deadline lens, the final milestone is '{project_milestone}'
    (the one with the latest release date). Judge whether the project will ship
    on time based on its completion and everything feeding it.
 
@@ -142,13 +144,13 @@ For milestones: base each milestone's status on the MILESTONE COMPLETION data
 (completion % plus days-to-release relative to today's date: {today_str}). Use the milestone names exactly as they
 appear. Do not invent milestones absent from that data. The statuses must be 'on_track', 'at_risk', or 'delayed'.
 CRITICAL DATE AWARENESS: Today is {today_str}. If a milestone's target date has already passed (days_to_release < 0) and unfinished items remain, it is 'delayed' (overdue by X days). NEVER say 'days remaining' for release dates that have already passed."""
-    else:
-        milestone_instructions = f"""4. For the project-deadline lens, there are no predefined milestones. Judge whether the project will ship
+        else:
+            milestone_instructions = f"""4. For the project-deadline lens, there are no predefined milestones. Judge whether the project will ship
    on time based on overall completion and forecast metrics relative to today's date: {today_str}.
 
 Note: There are no milestones defined for this project. Do not invent any milestones."""
 
-    prompt = f"""You are an experienced Technical Program Manager writing a
+        prompt = f"""You are an experienced Technical Program Manager writing a
 status assessment for stakeholders.
 
 Today's Date: {today_str}
@@ -215,19 +217,21 @@ Today's Date: {datetime.now(UTC).strftime('%Y-%m-%d')}
 {lenses}
 
 ===== METRICS SNAPSHOT (script-computed, exact) =====
-{json.dumps(metrics, indent=2, default=str)}
+{json.dumps(compact_metrics(metrics), default=str)}
 """
 
-    assessment = _call_gemini_assessment(prompt)
+        assessment = _call_gemini_assessment(prompt)
 
     if assessment is None:
-        cached = get_cached_assessment(db, mode=mode, project_key=project_key)
-        if cached and isinstance(cached, dict) and "overall_status" in cached:
-            assessment = cached
-            assessment["notice"] = "Metrics updated. AI commentary preserved from cached report (LLM temporarily busy)."
-        else:
+        if use_llm:
+            cached = get_cached_assessment(db, mode=mode, project_key=project_key)
+            if cached and isinstance(cached, dict) and "overall_status" in cached:
+                assessment = cached
+                assessment["notice"] = "Metrics updated. AI commentary preserved from cached report (LLM temporarily busy)."
+        if assessment is None:
             assessment = _build_fallback_assessment(metrics, mode=mode)
-            assessment["notice"] = "Metrics updated. AI commentary generated via deterministic fallback (LLM temporarily busy)."
+            if use_llm:
+                assessment["notice"] = "Metrics updated. AI commentary generated via deterministic fallback (LLM temporarily busy)."
 
     assessment.setdefault("predictability_comment", "")
     assessment.setdefault("predictability_summary", "")

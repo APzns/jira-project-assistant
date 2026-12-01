@@ -180,6 +180,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Ingest issues and sprints from Jira into database.")
     parser.add_argument("--project", "-p", nargs="*", default=None, help="Specific project key(s) to ingest (e.g. PAY, CHK, AIP)")
     parser.add_argument("--all", "-a", action="store_true", help="Ingest all registered projects")
+    parser.add_argument("--warm-skills", action="store_true", help="Pre-compute all AI skills via LLM after ingestion (uses ~30 requests)")
 
     args = parser.parse_args()
 
@@ -284,10 +285,13 @@ def main() -> None:
         answers_cleared = clear_answer_cache()
         print(f"Done. Cache refreshed: cleared {invalidated_count} active skill entries, pruned {pruned_count} stale records, evicted {answers_cleared} cached answers.")
 
-        print("Pre-computing all AI Project Assistant Skills...")
-        from src.jira_ai.api.routes.skills import warmup_skills_cache
-        warmed_skills = warmup_skills_cache(session, force=True)
-        print(f"Done. AI skills pre-computed for projects: {', '.join(warmed_skills)}")
+        if args.warm_skills or os.environ.get("WARMUP_SKILLS_ON_INGEST", "").lower() in ("true", "1"):
+            print("Pre-computing all AI Project Assistant Skills...")
+            from src.jira_ai.api.routes.skills import warmup_skills_cache
+            warmed_skills = warmup_skills_cache(session, force=True)
+            print(f"Done. AI skills pre-computed for projects: {', '.join(warmed_skills)}")
+        else:
+            print("Skipping LLM skills warmup (generated lazily on first request; pass --warm-skills to pre-warm).")
     finally:
         session.close()
 

@@ -24,12 +24,23 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.auth_helpers import authed_client
 from src.jira_ai.api.services.llm import (
     _answer_cache,
     _sanitize_sql_for_dialect,
     clear_answer_cache,
 )
-from src.jira_ai.api.services.models import ALL_MODELS, _model_usage, pick_model
+from src.jira_ai.api.services.models import (
+    ALL_MODELS,
+    DEFAULT_TIMEOUT_MS,
+    ERROR_BACKOFF_S,
+    MAX_DEGRADED_ATTEMPTS,
+    MAX_MODEL_ATTEMPTS,
+    _model_usage,
+    generate_with_failover,
+    pick_model,
+    record_error,
+)
 from src.jira_ai.api.services.security import MAX_QUESTION_LENGTH, check_input_injection
 from src.jira_ai.api.services.skill_cache import get_cached_skill, save_skill_cache
 from src.jira_ai.ingestion.models import Base
@@ -341,7 +352,7 @@ class TestFallbackFlag(unittest.TestCase):
             yield self.session
 
         app.dependency_overrides[get_db] = override
-        client = TestClient(app, headers={"Authorization": "Basic ZGVtbzpEZW0wNjQzNQ=="})
+        client = authed_client(app)
         try:
             with patch("src.jira_ai.api.routes.skills._call_gemini", return_value=None):
                 return client.post(f"/skills/{endpoint}", json={"force_refresh": True}).json()
@@ -396,6 +407,103 @@ class TestModelPickerGuard(unittest.TestCase):
     def test_returns_valid_model_normally(self):
         result = pick_model()
         self.assertIn(result, [m["name"] for m in ALL_MODELS])
+
+    def test_exclude_advances_through_all_distinct_models(self):
+        for m in ALL_MODELS:
+            _model_usage[m["name"]]["last_error"] = 0.0
+            _model_usage[m["name"]]["rpd_count"] = 0
+        tried = set()
+        for _ in range(len(ALL_MODELS)):
+            choice = pick_model(prefer_lite=False, exclude=tried)
+            self.assertNotIn(choice, tried)
+            tried.add(choice)
+        self.assertEqual(tried, {m["name"] for m in ALL_MODELS})
+
+    def test_error_backoff_exceeds_default_timeout(self):
+        self.assertGreater(ERROR_BACKOFF_S, DEFAULT_TIMEOUT_MS / 1000.0)
+
+    def test_skips_recently_errored_model_and_picks_least_recently_failed_when_all_errored(self):
+        now = time.time()
+        try:
+            first = pick_model(prefer_lite=False)
+            record_error(first)
+            second = pick_model(prefer_lite=False)
+            self.assertNotEqual(second, first)
+
+            # Mark every model as recently errored, with the last model having the oldest error
+            names = [m["name"] for m in ALL_MODELS]
+            for idx, name in enumerate(names):
+                _model_usage[name]["last_error"] = now - idx
+            oldest_failed = names[-1]
+            self.assertEqual(pick_model(prefer_lite=False), oldest_failed)
+        finally:
+            for m in ALL_MODELS:
+                _model_usage[m["name"]]["last_error"] = 0.0
+
+    def test_record_error_marks_daily_quota_exhausted(self):
+        today = time.strftime("%Y-%m-%d")
+        target = ALL_MODELS[0]["name"]
+        try:
+            _model_usage[target]["rpd_count"] = 0
+            _model_usage[target]["last_error"] = 0.0
+            record_error(target, Exception("429 RESOURCE_EXHAUSTED GenerateRequestsPerDayPerProjectPerModel-FreeTier"))
+            self.assertEqual(_model_usage[target]["rpd_date"], today)
+            self.assertGreaterEqual(_model_usage[target]["rpd_count"], ALL_MODELS[0]["rpd"])
+            self.assertNotEqual(pick_model(prefer_lite=False), target)
+        finally:
+            _model_usage[target]["rpd_count"] = 0
+            _model_usage[target]["last_error"] = 0.0
+
+    def test_generate_with_failover_caps_attempts_and_escalates_to_lite(self):
+        for m in ALL_MODELS:
+            _model_usage[m["name"]]["last_error"] = 0.0
+            _model_usage[m["name"]]["rpd_count"] = 0
+            _model_usage[m["name"]]["rpm_window"] = []
+
+        called_models = []
+        mock_client = MagicMock()
+
+        def fake_generate(model, contents, config):
+            called_models.append(model)
+            raise Exception("503 UNAVAILABLE")
+
+        mock_client.models.generate_content.side_effect = fake_generate
+
+        try:
+            with patch("src.jira_ai.api.services.models.get_client", return_value=mock_client), \
+                 patch("src.jira_ai.api.services.models.time.sleep"):
+                res = generate_with_failover(contents="hi", config={}, prefer_lite=False, context_label="test")
+
+            self.assertIsNone(res)
+            self.assertEqual(len(called_models), MAX_MODEL_ATTEMPTS)
+            # First attempt is standard model; second escalates directly to lite tier
+            self.assertEqual(called_models[1], "gemini-3.5-flash-lite")
+        finally:
+            for m in ALL_MODELS:
+                _model_usage[m["name"]]["last_error"] = 0.0
+                _model_usage[m["name"]]["rpd_count"] = 0
+                _model_usage[m["name"]]["rpm_window"] = []
+
+    def test_generate_with_failover_degraded_mode_tries_only_once(self):
+        now = time.time()
+        for m in ALL_MODELS:
+            _model_usage[m["name"]]["last_error"] = now
+            _model_usage[m["name"]]["rpd_count"] = 0
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = Exception("429 RESOURCE_EXHAUSTED")
+
+        try:
+            with patch("src.jira_ai.api.services.models.get_client", return_value=mock_client), \
+                 patch("src.jira_ai.api.services.models.time.sleep"):
+                res = generate_with_failover(contents="hi", config={}, prefer_lite=False, context_label="test")
+
+            self.assertIsNone(res)
+            self.assertEqual(mock_client.models.generate_content.call_count, MAX_DEGRADED_ATTEMPTS)
+        finally:
+            for m in ALL_MODELS:
+                _model_usage[m["name"]]["last_error"] = 0.0
+                _model_usage[m["name"]]["rpd_count"] = 0
 
 
 # ===========================================================================

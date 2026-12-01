@@ -1,7 +1,7 @@
 import { $, setText, show, hide, escapeHtml, fmtDate, renderMarkdown } from "./utils.js";
 import { API_BASE, ENV, state } from "./state.js";
 import { assessRisks, forecastDelivery, sprintPlanning } from "./skills.js";
-import { fetchWithTimeout, fetchAssessment, fetchStatsSummary, fetchProjects } from "./api.js";
+import { fetchWithTimeout, fetchAssessment, fetchStatsSummary, fetchProjects, fetchCurrentUser, logout } from "./api.js";
 import { renderAssessmentTab } from "./views/assessment.js";
 import { renderStatusTab } from "./views/status.js";
 import { renderDeliveryTab } from "./views/delivery.js";
@@ -168,6 +168,23 @@ function navigate(hash) {
 }
 
 
+/* ---------- Session (signed-in user + sign out) ---------- */
+async function initSession() {
+  $("logout-btn")?.addEventListener("click", () => logout());
+  try {
+    const me = await fetchCurrentUser();
+    if (!me) return;
+    window.currentUser = me.username;
+    window.currentRole = me.role;
+    setText("user-chip-name", me.username);
+    setText("user-chip-role", me.role);
+    $("user-chip")?.removeAttribute("hidden");
+    $("logout-btn")?.removeAttribute("hidden");
+  } catch (err) {
+    console.warn("Could not load current user:", err);
+  }
+}
+
 /* ---------- Sidebar Navigation Events ---------- */
 function initSidebarNav() {
   const sidebarNav = document.querySelector(".sidebar-nav");
@@ -268,6 +285,8 @@ function onReady() {
   $("assess-button")?.addEventListener("click", () => {
     loadDashboardForProject(state.currentProject || "CORE", true);
   });
+
+  initSession();
 
   navigate(window.location.hash || "#main");
 

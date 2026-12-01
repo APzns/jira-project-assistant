@@ -1,13 +1,13 @@
 """stakeholders.py — /stakeholders endpoint: read, write, and manage stakeholder profiles with user ownership & permissions."""
 
-import base64
 import json
-import os
 import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
+
+from src.jira_ai.api.services.auth import current_username
 
 router = APIRouter(prefix="/stakeholders", tags=["stakeholders"])
 
@@ -191,17 +191,8 @@ DEFAULT_STAKEHOLDERS = [
 
 
 def _get_current_username(request: Request) -> str:
-    """Extract username from Basic Auth header, defaulting to 'demo'."""
-    auth_header = request.headers.get("Authorization")
-    if auth_header and auth_header.startswith("Basic "):
-        try:
-            decoded = base64.b64decode(auth_header[6:]).decode("utf-8")
-            username, _, _ = decoded.partition(":")
-            if username:
-                return username.strip()
-        except Exception:
-            pass
-    return os.environ.get("BASIC_AUTH_USER", "demo").strip()
+    """Username of the signed-in user (resolved from the session cookie by the auth middleware)."""
+    return current_username(request)
 
 
 ROLE_TYPE_TO_CATEGORY = {

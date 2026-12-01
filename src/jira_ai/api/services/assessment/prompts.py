@@ -2,16 +2,11 @@
 
 import json
 import logging
-import os
-import time
 
 from src.jira_ai.api.services.assessment.evaluators import _forecast_delay_days
 from src.jira_ai.api.services.models import (
-    RETRY_DELAY_S,
-    get_client,
-    pick_model,
-    record_error,
-    record_usage,
+    generate_with_failover,
+    get_timeout_ms,
 )
 
 logger = logging.getLogger("jira_ai")
@@ -281,31 +276,27 @@ def _build_fallback_assessment(metrics: dict, mode: str) -> dict:
 
 
 def _call_gemini_assessment(prompt: str) -> dict | None:
-    client = get_client()
-    if not client:
-        return None
+    parsed_result: dict | None = None
 
-    timeout_ms = int(os.environ.get("GEMINI_TIMEOUT_MS", "90000"))
-    for _attempt in range(5):
-        model_name = pick_model(prefer_lite=True)
-        try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config={
-                    "response_mime_type": "application/json",
-                    "response_schema": _RESPONSE_SCHEMA,
-                    "http_options": {"timeout": timeout_ms},
-                },
-            )
-            if resp and getattr(resp, "text", None):
-                parsed = json.loads(resp.text)
-                if isinstance(parsed, dict) and "overall_status" in parsed:
-                    record_usage(model_name)
-                    return parsed
-        except Exception as exc:
-            logger.warning("Gemini assessment call failed (model=%s, attempt=%d): %s", model_name, _attempt + 1, exc)
-            record_error(model_name)
-            time.sleep(RETRY_DELAY_S)
+    def _validate(resp) -> bool:
+        nonlocal parsed_result
+        if not (resp and getattr(resp, "text", None)):
+            return False
+        parsed = json.loads(resp.text)
+        if isinstance(parsed, dict) and "overall_status" in parsed:
+            parsed_result = parsed
+            return True
+        return False
 
-    return None
+    resp = generate_with_failover(
+        contents=prompt,
+        config={
+            "response_mime_type": "application/json",
+            "response_schema": _RESPONSE_SCHEMA,
+            "http_options": {"timeout": get_timeout_ms()},
+        },
+        prefer_lite=True,
+        context_label="Gemini assessment call",
+        validator=_validate,
+    )
+    return parsed_result if resp else None

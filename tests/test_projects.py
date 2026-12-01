@@ -9,6 +9,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.auth_helpers import authed_client
 from src.jira_ai.api.db import get_db
 from src.jira_ai.api.main import app
 from src.jira_ai.api.routes.projects import DEFAULT_PROJECTS
@@ -35,7 +36,7 @@ class TestProjectsEndpoint(unittest.TestCase):
                 db.close()
 
         app.dependency_overrides[get_db] = override_get_db
-        self.client = TestClient(app, headers={"Authorization": "Basic ZGVtbzpEZW0wNjQzNQ=="})
+        self.client = authed_client(app)
         # Reset projects to clean state before each test
         self.client.post("/projects/reset")
 

@@ -12,6 +12,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
 from src.jira_ai.api.services.llm import _load_ai_settings, chat_assistant
 from src.jira_ai.database import SessionLocal
 

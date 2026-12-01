@@ -1,11 +1,9 @@
 """main.py — FastAPI application entry point for the Jira AI analytics API."""
 
-import base64
 import logging
-import os
-import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote, urlparse
 
 from dotenv import load_dotenv
 
@@ -13,7 +11,7 @@ load_dotenv()
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from src.jira_ai.api.routes import (
@@ -28,6 +26,8 @@ from src.jira_ai.api.routes import (
     stakeholders,
     stats,
 )
+from src.jira_ai.api.routes import auth as auth_routes
+from src.jira_ai.api.services import auth
 from src.jira_ai.logging_config import setup_logging
 
 logger = setup_logging()
@@ -36,7 +36,8 @@ logger.info("Jira AI API service initializing...")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup: pre-warm caches so the first user request is fast."""
+    """Startup: validate auth config (fail fast) and pre-warm caches."""
+    auth.validate_auth_config()
     _logger = logging.getLogger("jira_ai")
     try:
         from src.jira_ai.api.db import get_db
@@ -64,43 +65,42 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ---- Basic Auth (protects the whole app: pages, static files, API) ----
-_AUTH_USER = os.environ.get("BASIC_AUTH_USER", "demo").strip()
-_AUTH_PASS = os.environ.get("BASIC_AUTH_PASS", "").strip()
+# ---- Session auth + RBAC (protects the whole app: pages, static files, API) ----
+# Paths that must work WITHOUT a session (health check for Cloud Run, login page + endpoints).
+_OPEN_PATHS = {"/health", "/login", "/auth/login", "/auth/logout"}
+_UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
-# Paths that must work WITHOUT a password (health check for Cloud Run).
-_OPEN_PATHS = {"/health"}
-
-
-def _check_basic_auth(header: str | None) -> bool:
-    """Return True if the Authorization header holds valid Basic credentials."""
-    if not header or not header.startswith("Basic "):
-        return False
-    try:
-        decoded = base64.b64decode(header[6:]).decode("utf-8")
-        username, _, password = decoded.partition(":")
-    except Exception:
-        return False
-    user_ok = secrets.compare_digest(username, _AUTH_USER)
-    pass_ok = secrets.compare_digest(password, _AUTH_PASS)
-    return user_ok and pass_ok
+def _json_error(status_code: int, detail: str) -> Response:
+    return JSONResponse({"detail": detail}, status_code=status_code)
 
 
 @app.middleware("http")
-async def basic_auth_middleware(request: Request, call_next):
-    if request.url.path in _OPEN_PATHS:
+async def auth_middleware(request: Request, call_next):
+    path = request.url.path
+    if path in _OPEN_PATHS:
         return await call_next(request)
 
-    if not _check_basic_auth(request.headers.get("Authorization")):
-        return Response(
-            status_code=401,
-            headers={"WWW-Authenticate": 'Basic realm="Jira AI"'},
-            content="Authentication required.",
-        )
+    user = auth.user_from_request(request)
+    if user is None:
+        wants_html = request.method == "GET" and "text/html" in request.headers.get("accept", "")
+        if wants_html:
+            return RedirectResponse(f"/login?next={quote(path)}", status_code=302)
+        return _json_error(401, "Authentication required.")
 
+    # CSRF defence in depth (cookies are SameSite=Lax): reject cross-origin state changes.
+    if request.method in _UNSAFE_METHODS:
+        origin = request.headers.get("origin")
+        if origin and urlparse(origin).netloc != request.headers.get("host", ""):
+            return _json_error(403, "Cross-origin request blocked.")
+
+    needed = auth.required_role(request.method, path)
+    if not auth.has_role(user, needed):
+        return _json_error(403, f"This action requires the '{needed}' role.")
+
+    request.state.user = user
     response = await call_next(request)
-    if request.url.path.endswith((".js", ".css", ".html")) or request.url.path == "/":
+    if path.endswith((".js", ".css", ".html")) or path == "/":
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
@@ -118,6 +118,7 @@ app.include_router(stakeholders.router)
 app.include_router(reports.router)
 app.include_router(projects.router)
 app.include_router(assistant.router)
+app.include_router(auth_routes.router)
 
 
 @app.get("/health")
@@ -125,8 +126,9 @@ def health() -> dict:
     return {"status": "ok", "service": "jira-ai-api"}
 
 @app.get("/me")
-def get_me() -> dict:
-    return {"username": _AUTH_USER}
+def get_me(request: Request) -> dict:
+    user = request.state.user
+    return {"username": user.username, "role": user.role}
 
 
 # ---- Frontend (served from the same app, so one URL / one password) ----

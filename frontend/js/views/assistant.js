@@ -73,13 +73,19 @@ function formatMarkdown(text) {
  * Render structured proposed template card.
  */
 const AVAILABLE_STAKEHOLDERS = [
-  { id: "exec-sponsor", name: "👑 Executive Sponsor", role: "executive" },
-  { id: "eng-lead-core", name: "⚙️ Engineering Lead", role: "engineering_lead" },
-  { id: "sec-lead", name: "🔒 Security Lead", role: "security_lead" },
-  { id: "qa-lead", name: "🧪 QA & Release Lead", role: "qa_lead" },
-  { id: "po-commerce", name: "🛒 Product Owner", role: "product_owner" },
-  { id: "pm-default", name: "🎯 Program Manager", role: "project_manager" }
+  { id: "exec", aliases: ["exec-sponsor"], name: "👑 Executive Sponsor", role: "executive" },
+  { id: "eng-lead", aliases: ["eng-lead-core"], name: "⚙️ Engineering Lead", role: "engineering_lead" },
+  { id: "qa-lead", aliases: [], name: "🧪 QA & Release Lead", role: "qa_lead" },
+  { id: "po-commerce", aliases: ["po-checkout"], name: "🛒 Product Owner", role: "product_owner" },
+  { id: "pm-default", aliases: [], name: "🎯 Program Manager", role: "project_manager" }
 ];
+
+function isStakeholderMatch(stakeholder, activeStkIds) {
+  if (!activeStkIds || !Array.isArray(activeStkIds)) return false;
+  if (activeStkIds.includes(stakeholder.id)) return true;
+  if (stakeholder.aliases && stakeholder.aliases.some(alias => activeStkIds.includes(alias))) return true;
+  return false;
+}
 
 /**
  * Render structured proposed template card.
@@ -87,17 +93,17 @@ const AVAILABLE_STAKEHOLDERS = [
 function renderProposedCard(tpl, messageIndex) {
   if (!tpl) return "";
   const blocksCount = (tpl.blocks || []).length;
-  const activeStkIds = tpl.stakeholder_ids || ["exec-sponsor", "sec-lead", "eng-lead-core", "pm-default"];
+  const activeStkIds = tpl.stakeholder_ids || ["exec", "eng-lead", "pm-default"];
   const scope = tpl.project_scope || tpl.project_key || "ALL";
   const format = (tpl.export_format || "html").toUpperCase();
 
   const activePills = AVAILABLE_STAKEHOLDERS
-    .filter(s => activeStkIds.includes(s.id))
+    .filter(s => isStakeholderMatch(s, activeStkIds))
     .map(s => `<span class="context-pill" style="background: rgba(99, 102, 241, 0.2); border: 1px solid rgba(99, 102, 241, 0.4); font-size: 11px; padding: 2px 8px; border-radius: 12px; color: #a5b4fc;">${escapeHtml(s.name)}</span>`)
     .join(" ");
 
   const toggleChips = AVAILABLE_STAKEHOLDERS.map(s => {
-    const isSelected = activeStkIds.includes(s.id);
+    const isSelected = isStakeholderMatch(s, activeStkIds);
     return `
       <button type="button" class="stk-toggle-chip" data-msg-idx="${messageIndex}" data-stk-id="${s.id}"
               style="padding: 4px 10px; border-radius: 14px; font-size: 11px; cursor: pointer; transition: all 0.2s;
@@ -300,8 +306,12 @@ function renderChatStream() {
       if (!msg || !msg.template) return;
       
       let stks = msg.template.stakeholder_ids || [];
-      if (stks.includes(stkId)) {
-        stks = stks.filter(id => id !== stkId);
+      const stkObj = AVAILABLE_STAKEHOLDERS.find(s => s.id === stkId);
+      const allAliases = stkObj ? [stkObj.id, ...(stkObj.aliases || [])] : [stkId];
+      const isAlreadySelected = stks.some(id => allAliases.includes(id));
+
+      if (isAlreadySelected) {
+        stks = stks.filter(id => !allAliases.includes(id));
       } else {
         stks.push(stkId);
       }
@@ -350,7 +360,7 @@ export async function sendAssistantMessage(userText) {
       message: text,
       user_prompt: text,
       project_key: (currentProj && currentProj !== "ALL") ? currentProj : null,
-      stakeholder_ids: ["exec-sponsor", "sec-lead", "eng-lead-core", "pm-default"],
+      stakeholder_ids: null,
       chat_history: _chatHistory.slice(0, -1),
       context: "assistant"
     };
@@ -445,7 +455,7 @@ export function generateReportFromAssistant(template) {
     template_id: "custom",
     name: tpl.name || "Custom AI Report",
     project_scope: tpl.project_scope || tpl.project_key || "ALL",
-    stakeholder_ids: tpl.stakeholder_ids || ["exec-sponsor", "sec-lead", "eng-lead-core", "pm-default"],
+    stakeholder_ids: tpl.stakeholder_ids || ["exec", "eng-lead", "pm-default"],
     stakeholder_notes: tpl.stakeholder_notes || "",
     blocks: (tpl.blocks || []).map((b, i) => ({
       id: `${b.block_type || b}_${i + 1}`,

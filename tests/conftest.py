@@ -20,6 +20,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from tests.auth_helpers import authed_client
 from src.jira_ai.api.db import get_db
 from src.jira_ai.api.main import app
 from src.jira_ai.database import Base
@@ -60,6 +61,6 @@ def client(db_engine):
             db.close()
 
     app.dependency_overrides[get_db] = override_get_db
-    _client = TestClient(app, headers={"Authorization": "Basic ZGVtbzpEZW0wNjQzNQ=="})
+    _client = authed_client(app)
     yield _client
     app.dependency_overrides.clear()

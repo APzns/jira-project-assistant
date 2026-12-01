@@ -23,13 +23,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from src.jira_ai.api.db import get_db
-from src.jira_ai.api.services.models import (
-    RETRY_DELAY_S,
-    get_client,
-    pick_model,
-    record_error,
-    record_usage,
-)
+from src.jira_ai.api.services.models import generate_with_failover
 from src.jira_ai.api.services.skill_cache import get_cached_skill, save_skill_cache
 
 logger = logging.getLogger("jira_ai")
@@ -139,7 +133,7 @@ def _settings_context_block(settings: dict) -> str:
 def _get_metrics_context(db: Session, project_key: str | None = None) -> tuple[dict, str]:
     """Pull cached assessment metrics and format them as both a raw dict and context JSON string."""
     try:
-        from src.jira_ai.api.services.assessment import get_cached_assessment
+        from src.jira_ai.api.services.assessment import compact_metrics, get_cached_assessment
         assess = get_cached_assessment(db, project_key=project_key)
         if not assess:
             from src.jira_ai.api.services.assessment import _compute_metrics
@@ -161,17 +155,13 @@ def _get_metrics_context(db: Session, project_key: str | None = None) -> tuple[d
         for k in ("overall_status", "headline", "reasoning", "risks", "recommended_actions"):
             if k in assess:
                 snapshot[k] = assess[k]
-        return snapshot, json.dumps(snapshot, default=str, indent=2)
+        return snapshot, json.dumps(compact_metrics(snapshot), default=str)
     except Exception as exc:
         logger.warning("skills.py: Could not load metrics context: %s", exc)
         return {}, "Metrics snapshot unavailable."
 
 
 def _call_gemini(system_instruction: str, user_prompt: str, response_schema: dict | None = None) -> str | None:
-    client = get_client()
-    if not client:
-        return None
-
     config_kwargs: dict = {
         "system_instruction": system_instruction,
         "temperature": 0.2,
@@ -182,19 +172,14 @@ def _call_gemini(system_instruction: str, user_prompt: str, response_schema: dic
         config_kwargs["response_schema"] = response_schema
 
     config = types.GenerateContentConfig(**config_kwargs)
-
-    for _attempt in range(5):
-        model_name = pick_model(prefer_lite=True)
-        try:
-            resp = client.models.generate_content(model=model_name, contents=user_prompt, config=config)
-            if resp and getattr(resp, "text", None):
-                record_usage(model_name)
-                return resp.text.strip()
-        except Exception as exc:
-            logger.warning("skills.py: LLM call failed with model %s: %s", model_name, exc)
-            record_error(model_name)
-            time.sleep(RETRY_DELAY_S)
-    return None
+    resp = generate_with_failover(
+        contents=user_prompt,
+        config=config,
+        prefer_lite=True,
+        context_label="skills.py LLM call",
+        validator=lambda r: bool(r and getattr(r, "text", None)),
+    )
+    return resp.text.strip() if resp and getattr(resp, "text", None) else None
 
 
 # ---------------------------------------------------------------------------

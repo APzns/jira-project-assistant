@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     database_url: str = ""
 
     # --- Authentication ---
+    # Multi-user login: JSON list of {"username", "role", "password_hash"} (see services/auth.py).
+    auth_users: str = ""
+    session_secret: str = ""  # Required when auth_users is set (signs session cookies).
+    session_max_age_hours: float = 8
+    # Legacy single-user fallback (becomes one 'admin' user when auth_users is empty).
     basic_auth_user: str = "demo"
     basic_auth_pass: str = ""  # Required in production; empty default fails auth safely.
 

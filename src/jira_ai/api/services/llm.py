@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+from datetime import UTC, date, datetime as dt_datetime, time as dt_time
 import decimal
 import json
 import logging
@@ -18,12 +19,18 @@ from google.genai import types
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
+from src.jira_ai.api.services.assessment.context import compact_metrics
 from src.jira_ai.api.services.models import (
+    MAX_DEGRADED_ATTEMPTS,
+    MAX_MODEL_ATTEMPTS,
     RETRY_DELAY_S,
+    any_model_available,
+    generate_with_failover,
     get_client,
     pick_model,
     record_error,
     record_usage,
+    should_continue_failover,
 )
 from src.jira_ai.api.services.security import (
     check_input_injection,
@@ -42,7 +49,7 @@ def _make_json_safe(obj: Any) -> Any:
         if obj % 1 == 0:
             return int(obj)
         return float(obj)
-    if isinstance(obj, (datetime.datetime, datetime.date, datetime.time)):
+    if isinstance(obj, (dt_datetime, date, dt_time)):
         return obj.isoformat()
     if isinstance(obj, uuid.UUID):
         return str(obj)
@@ -57,6 +64,8 @@ def _make_json_safe(obj: Any) -> Any:
 _SKILL_PATH = Path(__file__).resolve().parents[4] / ".agents" / "skills" / "answer-question" / "SKILL.md"
 _SKILLS_DIR = Path(__file__).resolve().parents[4] / ".agents" / "skills"
 _SETTINGS_FILE = Path(__file__).resolve().parents[4] / ".agents" / "settings" / "ai_settings.json"
+_STAKEHOLDERS_FILE = Path(__file__).resolve().parents[4] / ".agents" / "settings" / "stakeholders.json"
+_PROJECT_STAKEHOLDERS_FILE = Path(__file__).resolve().parents[4] / ".agents" / "settings" / "project_stakeholders.json"
 
 _DEFAULT_PERSONA = (
     "You are a senior Technical Program Manager for Project Horizon. "
@@ -84,19 +93,150 @@ def _load_skill_context(skill_name: str) -> str:
         return ""
 
 
+_AVAILABLE_REPORT_BLOCKS = [
+    {
+        "block_type": "exec_summary",
+        "title": "Executive AI Summary",
+        "category": "executive",
+        "desc": "Synthesizes overall delivery health, critical milestone trajectory (M0-M3), strategic narrative, and top blockers.",
+        "best_for": ["Executive Sponsor", "Leadership", "VP / SteerCo"],
+        "rationale": "Bottom-line RAG status and strategic milestone progress; avoids low-level ticket noise."
+    },
+    {
+        "block_type": "health_kpis",
+        "title": "KPI Health Metrics",
+        "category": "general",
+        "desc": "High-level KPI metrics: Overall Program Health Score, Sprint Predictability Index, and Capacity Drag.",
+        "best_for": ["All Stakeholders", "Program Manager", "Executive Sponsor"],
+        "rationale": "Establishes a quantitative baseline for sprint pacing and operational drag."
+    },
+    {
+        "block_type": "milestone_timeline",
+        "title": "Milestone Timeline & Targets",
+        "category": "delivery",
+        "desc": "Progress tracking across project milestones (M0 Architecture to M3 General Availability) with target dates and scope %.",
+        "best_for": ["Executive Sponsor", "Product Owner", "Program Manager"],
+        "rationale": "Essential when stakeholders care about launch dates, release targets, and milestone slippage."
+    },
+    {
+        "block_type": "burndown",
+        "title": "Burndown & Velocity Chart",
+        "category": "engineering",
+        "desc": "Sprint burndown trajectory, planned vs completed story points, and team velocity trends.",
+        "best_for": ["Engineering Lead", "Scrum Master", "Program Manager", "Product Owner"],
+        "rationale": "Crucial for sprint-level health, detecting carryover, and evaluating squad capacity. Omit for pure executive 1-pagers."
+    },
+    {
+        "block_type": "monte_carlo",
+        "title": "Monte Carlo Throughput Forecast",
+        "category": "forecasting",
+        "desc": "Probabilistic simulation (P50/P85/P95 completion dates) based on verified squad throughput history.",
+        "best_for": ["Executive Sponsor", "Program Manager", "Delivery Lead"],
+        "rationale": "Statistical confidence intervals for release dates, replacing subjective estimates with data."
+    },
+    {
+        "block_type": "dependency_matrix",
+        "title": "Team Dependencies Matrix",
+        "category": "coordination",
+        "desc": "Cross-team blocker analysis, critical path coupling, upstream gating risks, and cross-squad alignment.",
+        "best_for": ["Program Manager", "Engineering Lead", "Squad Leads"],
+        "rationale": "Vital for multi-squad initiatives (e.g. Checkout depending on Platform Core or Mobile Auth) to resolve blockers."
+    },
+    {
+        "block_type": "quality_defects",
+        "title": "Defect Ratio & Quality Breakdown",
+        "category": "quality",
+        "desc": "Defect density, severity distribution (Critical/High/Medium), escaped bugs, and technical debt ratio.",
+        "best_for": ["QA & Release Lead", "Engineering Lead", "Product Owner"],
+        "rationale": "Key for hardening sprints, release gating, defect stabilization, and technical debt remediation."
+    },
+    {
+        "block_type": "action_plan",
+        "title": "P1-P3 Tactical Action Plan",
+        "category": "action",
+        "desc": "Prioritized mitigations (P1 Critical, P2 Important, P3 Informational) with assigned squad owners and TPM actions.",
+        "best_for": ["All Stakeholders", "Program Manager", "Engineering Lead"],
+        "rationale": "Closes the loop by translating metrics into concrete, prioritized mitigations with clear ownership."
+    }
+]
+
+
+def _format_blocks_for_prompt() -> str:
+    lines = []
+    for b in _AVAILABLE_REPORT_BLOCKS:
+        lines.append(f"- **{b['block_type']}** ({b['title']}): {b['desc']} | Best for: {', '.join(b['best_for'])} | Rationale: {b['rationale']}")
+    return "\n".join(lines)
+
+
 def _load_ai_settings() -> dict:
-    """Load ai_settings.json; return defaults on any error."""
+    """Load ai_settings.json, resolve active profile, and return active settings."""
+    defaults = {
+        "active_profile_id": "default-exec",
+        "stakeholder": "program_manager",
+        "focus_teams": [],
+        "focus_epics": [],
+        "risk_categories": ["dependency", "velocity", "overcommitment"],
+        "min_risk_severity": "medium",
+        "summary_verbosity": "brief",
+        "custom_instructions": "",
+    }
     try:
         import json as _json
-        return _json.loads(_SETTINGS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {
-            "focus_teams": [],
-            "focus_epics": [],
-            "risk_categories": ["dependency", "velocity", "overcommitment"],
-            "min_risk_severity": "medium",
-            "summary_verbosity": "brief",
-        }
+        if not _SETTINGS_FILE.exists():
+            return defaults
+        data = _json.loads(_SETTINGS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return defaults
+        
+        profiles = data.get("profiles") or []
+        active_id = data.get("active_profile_id") or "default-exec"
+        active_profile = next((p for p in profiles if isinstance(p, dict) and p.get("id") == active_id), None)
+        if not active_profile and profiles:
+            active_profile = profiles[0]
+
+        res = dict(data)
+        if active_profile:
+            res["active_profile_name"] = active_profile.get("name", "Active Profile")
+            for k in ("stakeholder", "focus_teams", "focus_epics", "risk_categories",
+                      "min_risk_severity", "summary_verbosity", "custom_instructions"):
+                if k in active_profile:
+                    res[k] = active_profile[k]
+        return res
+    except Exception as exc:
+        logger.warning("Failed to load ai_settings: %s", exc)
+        return defaults
+
+
+def _load_stakeholders_data(project_key: str | None = None) -> dict:
+    """Load stakeholders and project-specific RACI assignments."""
+    import json as _json
+    stakeholders = []
+    project_stakeholders = {}
+    
+    try:
+        if _STAKEHOLDERS_FILE.exists():
+            raw_s = _json.loads(_STAKEHOLDERS_FILE.read_text(encoding="utf-8"))
+            stakeholders = raw_s.get("stakeholders", [])
+    except Exception as exc:
+        logger.warning("Could not load stakeholders.json: %s", exc)
+
+    try:
+        if _PROJECT_STAKEHOLDERS_FILE.exists():
+            project_stakeholders = _json.loads(_PROJECT_STAKEHOLDERS_FILE.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("Could not load project_stakeholders.json: %s", exc)
+
+    pkey = (project_key or "").upper()
+    proj_assignments = project_stakeholders.get(pkey, []) if pkey and pkey not in ("ALL", "GLOBAL") else []
+
+    stk_by_id = {s.get("id"): s for s in stakeholders if isinstance(s, dict) and "id" in s}
+
+    return {
+        "all_stakeholders": stakeholders,
+        "stakeholders_by_id": stk_by_id,
+        "project_stakeholders": project_stakeholders,
+        "current_project_assignments": proj_assignments
+    }
 
 
 def _settings_context_block(settings: dict, stakeholder_ids: list | None = None) -> str:
@@ -106,8 +246,10 @@ def _settings_context_block(settings: dict, stakeholder_ids: list | None = None)
     min_sev = settings.get("min_risk_severity", "medium")
     verbosity = settings.get("summary_verbosity", "brief")
     sh = settings.get("stakeholder", "general")
+    profile_name = settings.get("active_profile_name", "Default")
     custom_inst = settings.get("custom_instructions", "")
     lines = ["\n## Active AI Settings & Stakeholder Context"]
+    lines.append(f"- Active Profile: {profile_name}")
     if stakeholder_ids:
         lines.append(f"- Active Stakeholders: {', '.join(stakeholder_ids)}")
     lines.append(f"- Target User Persona (Style): {sh}")
@@ -287,21 +429,14 @@ Query recipes (use exactly these patterns — they match the dashboard):
 """
 
 def _call_gemini(prompt: str, config: dict) -> str | None:
-    client = get_client()
-    if not client:
-        return None
-    for _attempt in range(5):
-        model_name = pick_model(prefer_lite=False)
-        try:
-            resp = client.models.generate_content(model=model_name, contents=prompt, config=config)
-            if resp and getattr(resp, "text", None):
-                record_usage(model_name)
-                return resp.text.strip()
-        except Exception as exc:
-            logger.warning("LLM call failed with model %s: %s", model_name, exc)
-            record_error(model_name)
-            time.sleep(RETRY_DELAY_S)
-    return None
+    resp = generate_with_failover(
+        contents=prompt,
+        config=config,
+        prefer_lite=False,
+        context_label="llm._call_gemini",
+        validator=lambda r: bool(r and getattr(r, "text", None)),
+    )
+    return resp.text.strip() if resp and getattr(resp, "text", None) else None
 
 
 _distinct_cache = {"ts": 0, "data": ""}
@@ -465,36 +600,113 @@ def get_stakeholders_tool_logic(project_key: str | None = None) -> dict:
 
 
 
-def _compact_metrics(snapshot: dict) -> dict:
-    """Strip large lists from metrics to save prompt tokens."""
-    if not snapshot:
-        return {}
-    compact = snapshot.copy()
-    compact.pop("progress_issues", None)
-    compact.pop("status_breakdown", None)
-    
-    if "dependency_conflict_items" in compact and isinstance(compact["dependency_conflict_items"], list):
-        compact["dependency_conflict_items"] = compact["dependency_conflict_items"][:10]
-        
-    if "delayed_by_fixversion" in compact and isinstance(compact["delayed_by_fixversion"], list):
-        for fv in compact["delayed_by_fixversion"]:
-            fv.pop("issues", None)
-            
-    return compact
+_compact_metrics = compact_metrics
 
-def _get_metrics_snapshot(db, project_key: str | None = None) -> dict | None:
+
+def _get_assessment_and_snapshot(db, project_key: str | None = None) -> tuple[dict | None, dict | None]:
+    """Fetch instant assessment and compacted metrics snapshot in a single pass."""
     try:
         from src.jira_ai.api.services.assessment import get_instant_assessment
         assess = get_instant_assessment(db, mode="real", project_key=project_key)
         metrics = assess.get("metrics") if assess else None
-        return _compact_metrics(metrics) if metrics else None
+        return assess, (compact_metrics(metrics) if metrics else None)
     except Exception as exc:
         logger.warning("Could not load metrics snapshot for %s: %s", project_key, exc)
-        return None
+        return None, None
+
+
+def _get_metrics_snapshot(db, project_key: str | None = None) -> dict | None:
+    _, snap = _get_assessment_and_snapshot(db, project_key=project_key)
+    return snap
+
+
+def _execute_tool_call(
+    db,
+    tool_name: str,
+    tool_args: dict,
+    detected_pkey: str | None,
+    detected_pobj: dict | None,
+    client_ip: str | None,
+) -> tuple[dict, list | None, str | None]:
+    """Execute one LLM tool call and return (tool_result, rows_returned_update, executed_sql_update)."""
+    if tool_name == "get_program_metrics":
+        target_pk = tool_args.get("project_key") or detected_pkey
+        top_assess, snap = _get_assessment_and_snapshot(db, project_key=target_pk)
+        if not snap:
+            return {"error": f"Could not load metrics snapshot for {target_pk or 'program'}"}, None, None
+        risk_context = {k: snap[k] for k in (
+            "project_key",
+            "milestone_completion", "project_milestone",
+            "predictability", "team_predictability",
+            "defects_ratio", "team_defects_ratio", "bug_stats",
+            "overcommit_next", "overcommit_by_team",
+            "blocked_issues", "cross_team_blockers", "cross_team_pairs",
+            "dependency_conflicts", "unresolved_bugs",
+            "forecast_monte_carlo", "forecast_delay_days",
+            "delayed_by_fixversion", "overdue_points_pct",
+        ) if k in snap}
+        if isinstance(top_assess, dict):
+            for top_k in ("overall_status", "headline", "reasoning", "risks", "recommended_actions", "quality_summary"):
+                if top_k in top_assess:
+                    risk_context[top_k] = top_assess[top_k]
+        if detected_pobj:
+            risk_context["project_metadata"] = {
+                "key": detected_pobj.get("key"),
+                "name": detected_pobj.get("name"),
+                "lead": detected_pobj.get("lead"),
+                "status": detected_pobj.get("status"),
+                "progress_pct": detected_pobj.get("progress_pct"),
+                "progress_sp": detected_pobj.get("progress_sp"),
+                "target_release": detected_pobj.get("target_release"),
+                "blockers_count": detected_pobj.get("blockers_count"),
+            }
+        return {"untrusted_data_source": "metrics_snapshot", "data": _make_json_safe(risk_context)}, _make_json_safe([snap]), None
+
+    if tool_name == "query_database":
+        sql = tool_args.get("sql_query", "")
+        if not _is_safe(sql):
+            log_security_event("UNSAFE_SQL_BLOCKED", f"Generated unsafe SQL: {sql}", client_ip)
+            return {"error": "Generated query was not a safe read-only SELECT."}, None, sql
+        try:
+            _apply_readonly_guards(db)
+            sql_exec = _sanitize_sql_for_dialect(sql, db)
+            result = db.execute(text(sql_exec))
+            cols = list(result.keys())
+            rows = [dict(zip(cols, r)) for r in result.fetchall()]
+            safe_rows = _make_json_safe(rows[:MAX_ROWS])
+            return {"untrusted_data_source": "issues_table", "rows": safe_rows}, safe_rows, sql
+        except OperationalError as exc:
+            return {"error": f"DB connection error: {exc}. Please try again."}, None, sql
+        except SQLAlchemyError as exc:
+            return {"error": f"SQL Error: {exc}. Correct the column names or syntax and try again."}, None, sql
+
+    if tool_name == "get_project_charter":
+        target_pk = tool_args.get("project_key")
+        charter_data = get_project_charter_tool_logic(target_pk)
+        return {"charters": _make_json_safe(charter_data)}, None, None
+
+    if tool_name == "get_stakeholders":
+        target_pk = tool_args.get("project_key")
+        sh_data = get_stakeholders_tool_logic(target_pk)
+        return {"stakeholders": _make_json_safe(sh_data)}, None, None
+
+    return {"error": f"Unknown tool: {tool_name}"}, None, None
+
 
 def _classify_question(question: str) -> str:
     """Classify question to determine which context layers to include."""
     q = question.lower()
+    # Chart & report advisory (fast direct generation without SQL)
+    chart_kw = [
+        "which charts", "what charts", "recommend charts", "chart recommendation",
+        "charts to use", "charts should i use", "charts to include", "which visual blocks",
+        "what visual blocks", "recommend visual blocks", "visual blocks to use",
+        "report structure", "stakeholder expectations", "charts for stakeholder",
+        "charts for report", "report charts", "advise on charts", "advise on report",
+        "which chart", "what chart", "suggest charts", "which blocks"
+    ]
+    if any(kw in q for kw in chart_kw):
+        return "chart_advisory"
     # Simple lookups: charter, stakeholder, project info
     simple_kw = ["who leads", "who owns", "what projects", "list projects",
                  "project status", "what is the target", "tell me about"]
@@ -519,10 +731,6 @@ def answer_question(question: str, db, history: list | None = None,
     if injection_error:
         log_security_event("INPUT_INJECTION_BLOCKED", f"Blocked question: '{question[:100]}'", client_ip)
         return {"question": question, "answer": None, "error": injection_error}
-
-    # Log AI question with client IP address and UI context
-    from src.jira_ai.api.services.security import log_ai_question
-    log_ai_question(client_ip, question, context)
 
     norm = question.strip().lower()
     cache_key = f"{norm}|{project_key or 'ALL'}|{context or ''}"
@@ -657,6 +865,15 @@ If the question is a general portfolio-wide question (e.g. "how many total bugs 
             "release notes", "release summary", "changelog", "what shipped",
             "completed features", "fix version summary",
         ],
+        # ── Stakeholder expectations & chart advisory ─────────────────────────
+        "stakeholder-expectations": [
+            "which charts", "what charts", "recommend charts", "chart recommendation",
+            "charts to use", "charts should i use", "charts to include", "which visual blocks",
+            "what visual blocks", "recommend visual blocks", "visual blocks to use",
+            "report structure", "stakeholder expectations", "charts for stakeholder",
+            "charts for report", "report charts", "advise on charts", "advise on report",
+            "which chart", "what chart", "suggest charts", "which blocks",
+        ],
     }
 
     if skill_name and skill_name in _SKILL_INTENT_MAP:
@@ -721,11 +938,29 @@ not the LLM's training knowledge about hypothetical projects.
 
     q_type = _classify_question(question)
     
-    today_str = datetime.now(UTC).strftime('%Y-%m-%d')
+    today_str = dt_datetime.now(UTC).strftime('%Y-%m-%d')
     sys_persona = f"<persona>\n{persona}\nToday's Date: {today_str}\n</persona>"
     sys_project = f"<project_context>\nToday's Date: {today_str}\n{project_scope_directive}\n{project_ctx}\n{skill_ctx}\n{settings_block}\n</project_context>"
     
-    if q_type == "simple_lookup":
+    if q_type == "chart_advisory" or skill_used == "stakeholder-expectations":
+        stk_info = _load_stakeholders_data(detected_pkey)
+        assigned_text = ""
+        if stk_info.get("current_project_assignments"):
+            assigned_text = "\nAssigned Project Stakeholders (from project_stakeholders.json):\n" + "\n".join(
+                f"- Stakeholder: {a.get('stakeholder_id')} (RACI: {a.get('raci')}, Level: {a.get('reporting_level')}) | Notes: {a.get('project_notes')}"
+                for a in stk_info["current_project_assignments"]
+            )
+        sys_tools = f"""<tools_and_data>
+CHART ADVISORY DIRECTIVE:
+The user is asking for advice on report structure, stakeholder expectations, and recommended charts/visual blocks.
+Do NOT write or run SQL queries. Do NOT query database tables.
+Base your advice directly on the project context, assigned stakeholders, user AI settings, and available visual blocks.
+
+AVAILABLE VISUAL BLOCKS & CHARTS:
+{_format_blocks_for_prompt()}
+{assigned_text}
+</tools_and_data>"""
+    elif q_type == "simple_lookup":
         sys_tools = "<tools_and_data>\nYou have tools available: `get_project_charter` and `get_stakeholders`. Do not write SQL for simple lookups.\n</tools_and_data>"
     else:
         sys_tools = f"""<tools_and_data>
@@ -862,7 +1097,10 @@ Remember: Only answer the question based on the provided data context and tools.
     )
 
     messages.append(types.Content(role="user", parts=[types.Part.from_text(text=tagged_question)]))
-    tools = [get_program_metrics_tool, query_database_tool, get_project_charter_tool, get_stakeholders_tool]
+    if q_type == "chart_advisory" or skill_used == "stakeholder-expectations":
+        tools = None
+    else:
+        tools = [get_program_metrics_tool, query_database_tool, get_project_charter_tool, get_stakeholders_tool]
 
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
@@ -875,27 +1113,19 @@ Remember: Only answer the question based on the provided data context and tools.
     executed_sql = None
     rows_returned = None
     tool_call_count = 0
-    
+    prefer_lite_chat = q_type in ("chart_advisory", "simple_lookup") or skill_used == "stakeholder-expectations"
+
     while tool_call_count < MAX_TOOL_CALLS:
-        response = None
-        for _attempt in range(5):
-            model_name = pick_model(prefer_lite=False)
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=messages,
-                    config=config,
-                )
-                record_usage(model_name)
-                break
-            except Exception as exc:
-                logger.warning("generate_content failed for %s: %s", model_name, exc)
-                record_error(model_name)
-                time.sleep(RETRY_DELAY_S)
-        
+        response = generate_with_failover(
+            contents=messages,
+            config=config,
+            prefer_lite=prefer_lite_chat,
+            context_label="answer_question",
+        )
+
         if not response:
-            return {"question": question, "answer": None, "error": "AI service failed to respond."}
-        
+            break
+
         # Check if the model answered directly with text (no tool call)
         if not getattr(response, "function_calls", None):
             text_answer = ""
@@ -914,7 +1144,7 @@ Remember: Only answer the question based on the provided data context and tools.
                     out["rows"] = rows_returned
                 if SHOW_SQL and executed_sql:
                     out["sql"] = executed_sql
-                
+
                 if not history and out.get("answer"):
                     _answer_cache[cache_key] = (time.time(), out)
                 return out
@@ -926,7 +1156,7 @@ Remember: Only answer the question based on the provided data context and tools.
         for function_call in response.function_calls:
             tool_call_count += 1
             tool_name = function_call.name
-            
+
             if hasattr(function_call.args, "get"):
                 tool_args = function_call.args
             elif isinstance(function_call.args, dict):
@@ -934,78 +1164,13 @@ Remember: Only answer the question based on the provided data context and tools.
             else:
                 tool_args = dict(function_call.args) if function_call.args else {}
 
-            if tool_name == "get_program_metrics":
-                target_pk = tool_args.get("project_key") or detected_pkey
-                snap = _get_metrics_snapshot(db, project_key=target_pk)
-                if snap:
-                    risk_context = {k: snap[k] for k in (
-                        "project_key",
-                        "milestone_completion", "project_milestone",
-                        "predictability", "team_predictability",
-                        "defects_ratio", "team_defects_ratio", "bug_stats",
-                        "overcommit_next", "overcommit_by_team",
-                        "blocked_issues", "cross_team_blockers", "cross_team_pairs",
-                        "dependency_conflicts", "unresolved_bugs",
-                        "forecast_monte_carlo", "forecast_delay_days",
-                        "delayed_by_fixversion", "overdue_points_pct",
-                    ) if k in snap}
-                    try:
-                        from src.jira_ai.api.services.assessment import (
-                            get_instant_assessment,
-                        )
-                        top_assess = get_instant_assessment(db, mode="real", project_key=target_pk)
-                        for top_k in ("overall_status", "headline", "reasoning", "risks", "recommended_actions", "quality_summary"):
-                            if top_k in top_assess:
-                                risk_context[top_k] = top_assess[top_k]
-                    except Exception:
-                        pass
-                    if detected_pobj:
-                        risk_context["project_metadata"] = {
-                            "key": detected_pobj.get("key"),
-                            "name": detected_pobj.get("name"),
-                            "lead": detected_pobj.get("lead"),
-                            "status": detected_pobj.get("status"),
-                            "progress_pct": detected_pobj.get("progress_pct"),
-                            "progress_sp": detected_pobj.get("progress_sp"),
-                            "target_release": detected_pobj.get("target_release"),
-                            "blockers_count": detected_pobj.get("blockers_count"),
-                        }
-                    tool_result = {"untrusted_data_source": "metrics_snapshot", "data": _make_json_safe(risk_context)}
-                    rows_returned = _make_json_safe([snap])
-                else:
-                    tool_result = {"error": f"Could not load metrics snapshot for {target_pk or 'program'}"}
-                    
-            elif tool_name == "query_database":
-                sql = tool_args.get("sql_query", "")
-                executed_sql = sql
-                if not _is_safe(sql):
-                    log_security_event("UNSAFE_SQL_BLOCKED", f"Generated unsafe SQL: {sql}", client_ip)
-                    tool_result = {"error": "Generated query was not a safe read-only SELECT."}
-                else:
-                    try:
-                        _apply_readonly_guards(db)
-                        sql = _sanitize_sql_for_dialect(sql, db)
-                        result = db.execute(text(sql))
-                        cols = list(result.keys())
-                        rows = [dict(zip(cols, r)) for r in result.fetchall()]
-                        safe_rows = _make_json_safe(rows[:MAX_ROWS])
-                        tool_result = {"untrusted_data_source": "issues_table", "rows": safe_rows}
-                        rows_returned = safe_rows
-                    except OperationalError as exc:
-                        tool_result = {"error": f"DB connection error: {exc}. Please try again."}
-                    except SQLAlchemyError as exc:
-                        tool_result = {"error": f"SQL Error: {exc}. Correct the column names or syntax and try again."}
-
-            elif tool_name == "get_project_charter":
-                target_pk = tool_args.get("project_key")
-                charter_data = get_project_charter_tool_logic(target_pk)
-                tool_result = {"charters": _make_json_safe(charter_data)}
-            elif tool_name == "get_stakeholders":
-                target_pk = tool_args.get("project_key")
-                sh_data = get_stakeholders_tool_logic(target_pk)
-                tool_result = {"stakeholders": _make_json_safe(sh_data)}
-            else:
-                tool_result = {"error": f"Unknown tool: {tool_name}"}
+            tool_result, new_rows, new_sql = _execute_tool_call(
+                db, tool_name, tool_args, detected_pkey, detected_pobj, client_ip
+            )
+            if new_rows is not None:
+                rows_returned = new_rows
+            if new_sql is not None:
+                executed_sql = new_sql
 
             tool_response_parts.append(
                 types.Part.from_function_response(name=tool_name, response=_make_json_safe(tool_result))
@@ -1020,64 +1185,64 @@ Remember: Only answer the question based on the provided data context and tools.
                 temperature=0.2,
                 max_output_tokens=2000,
             )
-            for _attempt in range(5):
-                model_name = pick_model(prefer_lite=False)
-                try:
-                    final_response = client.models.generate_content(
-                        model=model_name,
-                        contents=messages,
-                        config=config_no_tools,
-                    )
-                    text_answer = ""
-                    if getattr(final_response, "text", None):
-                        text_answer = final_response.text.strip()
-                    elif getattr(final_response, "candidates", None) and final_response.candidates[0].content.parts:
-                        text_parts = [p.text for p in final_response.candidates[0].content.parts if getattr(p, "text", None)]
-                        text_answer = "".join(text_parts).strip()
-                    
-                    if text_answer:
-                        clean_answer = sanitize_output(text_answer)
-                        out = {"question": question, "answer": clean_answer, "error": None}
-                        if skill_used: out["skill_used"] = skill_used
-                        if rows_returned is not None: out["rows"] = rows_returned
-                        if SHOW_SQL and executed_sql: out["sql"] = executed_sql
-                        if not history and out.get("answer"):
-                            _answer_cache[cache_key] = (time.time(), out)
-                        return out
-                except Exception as exc:
-                    logger.warning("Final generate_content failed for %s: %s", model_name, exc)
-                    time.sleep(RETRY_DELAY_S)
+            final_response = generate_with_failover(
+                contents=messages,
+                config=config_no_tools,
+                prefer_lite=prefer_lite_chat,
+                context_label="answer_question final synthesis",
+            )
+            if final_response:
+                text_answer = ""
+                if getattr(final_response, "text", None):
+                    text_answer = final_response.text.strip()
+                elif getattr(final_response, "candidates", None) and final_response.candidates[0].content.parts:
+                    text_parts = [p.text for p in final_response.candidates[0].content.parts if getattr(p, "text", None)]
+                    text_answer = "".join(text_parts).strip()
+
+                if text_answer:
+                    clean_answer = sanitize_output(text_answer)
+                    out = {"question": question, "answer": clean_answer, "error": None}
+                    if skill_used: out["skill_used"] = skill_used
+                    if rows_returned is not None: out["rows"] = rows_returned
+                    if SHOW_SQL and executed_sql: out["sql"] = executed_sql
+                    if not history and out.get("answer"):
+                        _answer_cache[cache_key] = (time.time(), out)
+                    return out
             break
 
     # Clean formatted fallback if LLM synthesis cannot complete
     if rows_returned:
-        summary_lines = ["*The AI retrieved data but was unable to fully synthesize it into an answer:*\n"]
-        for item in rows_returned[:8]:
-            if isinstance(item, dict):
-                if "project_key" in item or "overall_status" in item:
-                    pk = item.get("project_key") or "Portfolio"
-                    st = item.get("overall_status") or "Active"
-                    summary_lines.append(f"- **Project Scope**: `{pk}` (Status: **{st}**)")
-                    if item.get("headline"):
-                        summary_lines.append(f"  - **Headline**: {item.get('headline')}")
-                    if item.get("risks"):
-                        risks_list = item.get("risks")
-                        if isinstance(risks_list, list):
-                            risk_strs = [r.get("title") or r.get("finding") if isinstance(r, dict) else str(r) for r in risks_list[:4]]
-                            summary_lines.append(f"  - **Active Risks**: {', '.join(risk_strs)}")
-                    if item.get("blocked_issues"):
-                        summary_lines.append(f"  - **Blocked Issues**: {item.get('blocked_issues')} issues")
-                elif "key" in item and "summary" in item:
-                    summary_lines.append(f"- **{item.get('key')}**: {item.get('summary')} *(Status: {item.get('status', 'N/A')}, Team: {item.get('team', 'N/A')})*")
-                else:
-                    summary_lines.append("- " + ", ".join(f"**{k}**: {v}" for k, v in list(item.items())[:5]))
-            else:
-                summary_lines.append(f"- {str(item)}")
-        
-        fallback_msg = "\n".join(summary_lines)
+        fallback_msg = _format_rows_fallback(rows_returned)
         return {"question": question, "answer": fallback_msg, "error": None, "rows": rows_returned}
 
-    return {"question": question, "answer": None, "error": "AI service could not finalize the response. Please try rephrasing."}
+    return {"question": question, "answer": None, "error": "AI service failed to respond."}
+
+
+def _format_rows_fallback(rows_returned: list) -> str:
+    """Format retrieved metrics or issue rows when LLM synthesis is unavailable."""
+    summary_lines = ["*The AI retrieved data but was unable to fully synthesize it into an answer:*\n"]
+    for item in rows_returned[:8]:
+        if isinstance(item, dict):
+            if "project_key" in item or "overall_status" in item:
+                pk = item.get("project_key") or "Portfolio"
+                st = item.get("overall_status") or "Active"
+                summary_lines.append(f"- **Project Scope**: `{pk}` (Status: **{st}**)")
+                if item.get("headline"):
+                    summary_lines.append(f"  - **Headline**: {item.get('headline')}")
+                if item.get("risks"):
+                    risks_list = item.get("risks")
+                    if isinstance(risks_list, list):
+                        risk_strs = [r.get("title") or r.get("finding") if isinstance(r, dict) else str(r) for r in risks_list[:4]]
+                        summary_lines.append(f"  - **Active Risks**: {', '.join(risk_strs)}")
+                if item.get("blocked_issues"):
+                    summary_lines.append(f"  - **Blocked Issues**: {item.get('blocked_issues')} issues")
+            elif "key" in item and "summary" in item:
+                summary_lines.append(f"- **{item.get('key')}**: {item.get('summary')} *(Status: {item.get('status', 'N/A')}, Team: {item.get('team', 'N/A')})*")
+            else:
+                summary_lines.append("- " + ", ".join(f"**{k}**: {v}" for k, v in list(item.items())[:5]))
+        else:
+            summary_lines.append(f"- {str(item)}")
+    return "\n".join(summary_lines)
 
 def answer_question_stream(question: str, db, history: list | None = None,
                     context: str | None = None, client_ip: str | None = None,
@@ -1091,10 +1256,6 @@ def answer_question_stream(question: str, db, history: list | None = None,
         log_security_event("INPUT_INJECTION_BLOCKED", f"Blocked question: '{question[:100]}'", client_ip)
         yield f'data: {json.dumps({"question": question, "answer": None, "error": injection_error})}\n\n'
         return
-
-    # Log AI question with client IP address and UI context
-    from src.jira_ai.api.services.security import log_ai_question
-    log_ai_question(client_ip, question, context)
 
     norm = question.strip().lower()
     cache_key = f"{norm}|{project_key or 'ALL'}|{context or ''}"
@@ -1231,6 +1392,15 @@ If the question is a general portfolio-wide question (e.g. "how many total bugs 
             "release notes", "release summary", "changelog", "what shipped",
             "completed features", "fix version summary",
         ],
+        # ── Stakeholder expectations & chart advisory ─────────────────────────
+        "stakeholder-expectations": [
+            "which charts", "what charts", "recommend charts", "chart recommendation",
+            "charts to use", "charts should i use", "charts to include", "which visual blocks",
+            "what visual blocks", "recommend visual blocks", "visual blocks to use",
+            "report structure", "stakeholder expectations", "charts for stakeholder",
+            "charts for report", "report charts", "advise on charts", "advise on report",
+            "which chart", "what chart", "suggest charts", "which blocks",
+        ],
     }
 
     if skill_name and skill_name in _SKILL_INTENT_MAP:
@@ -1320,11 +1490,29 @@ not the LLM's training knowledge about hypothetical projects.
 
     q_type = _classify_question(question)
     
-    today_str = datetime.now(UTC).strftime('%Y-%m-%d')
+    today_str = dt_datetime.now(UTC).strftime('%Y-%m-%d')
     sys_persona = f"<persona>\n{persona}\nToday's Date: {today_str}\n</persona>"
     sys_project = f"<project_context>\nToday's Date: {today_str}\n{project_scope_directive}\n{project_ctx}\n{skill_ctx}\n{settings_block}\n</project_context>"
     
-    if q_type == "simple_lookup":
+    if q_type == "chart_advisory" or skill_used == "stakeholder-expectations":
+        stk_info = _load_stakeholders_data(detected_pkey)
+        assigned_text = ""
+        if stk_info.get("current_project_assignments"):
+            assigned_text = "\nAssigned Project Stakeholders (from project_stakeholders.json):\n" + "\n".join(
+                f"- Stakeholder: {a.get('stakeholder_id')} (RACI: {a.get('raci')}, Level: {a.get('reporting_level')}) | Notes: {a.get('project_notes')}"
+                for a in stk_info["current_project_assignments"]
+            )
+        sys_tools = f"""<tools_and_data>
+CHART ADVISORY DIRECTIVE:
+The user is asking for advice on report structure, stakeholder expectations, and recommended charts/visual blocks.
+Do NOT write or run SQL queries. Do NOT query database tables.
+Base your advice directly on the project context, assigned stakeholders, user AI settings, and available visual blocks.
+
+AVAILABLE VISUAL BLOCKS & CHARTS:
+{_format_blocks_for_prompt()}
+{assigned_text}
+</tools_and_data>"""
+    elif q_type == "simple_lookup":
         sys_tools = "<tools_and_data>\nYou have tools available: `get_project_charter` and `get_stakeholders`. Do not write SQL for simple lookups.\n</tools_and_data>"
     else:
         sys_tools = f"""<tools_and_data>
@@ -1461,7 +1649,10 @@ Remember: Only answer the question based on the provided data context and tools.
     )
 
     messages.append(types.Content(role="user", parts=[types.Part.from_text(text=tagged_question)]))
-    tools = [get_program_metrics_tool, query_database_tool, get_project_charter_tool, get_stakeholders_tool]
+    if q_type == "chart_advisory" or skill_used == "stakeholder-expectations":
+        tools = None
+    else:
+        tools = [get_program_metrics_tool, query_database_tool, get_project_charter_tool, get_stakeholders_tool]
 
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
@@ -1474,46 +1665,26 @@ Remember: Only answer the question based on the provided data context and tools.
     executed_sql = None
     rows_returned = None
     tool_call_count = 0
-    
-    while tool_call_count < MAX_TOOL_CALLS:
-        stream_success = False
-        full_text = ""
-        function_calls = []
-        raw_parts = []
+    prefer_lite_stream = q_type in ("chart_advisory", "simple_lookup") or skill_used == "stakeholder-expectations"
 
-        for _attempt in range(5):
-            model_name = pick_model(prefer_lite=False)
-            try:
-                response_stream = client.models.generate_content_stream(
-                    model=model_name,
-                    contents=messages,
-                    config=config,
-                )
-                # Attempt to consume the stream inside the try block
-                for chunk in response_stream:
-                    if getattr(chunk, "candidates", None) and chunk.candidates:
-                        for part in chunk.candidates[0].content.parts:
-                            raw_parts.append(part)
-                            if getattr(part, "function_call", None):
-                                function_calls.append(part.function_call)
-                            if getattr(part, "text", None):
-                                full_text += part.text
-                                yield f'data: {json.dumps({"chunk": part.text})}\n\n'
-                
-                stream_success = True
-                record_usage(model_name)
-                break
-            except Exception as exc:
-                logger.warning("generate_content_stream failed for %s: %s", model_name, exc)
-                record_error(model_name)
-                time.sleep(RETRY_DELAY_S)
-                # If it failed after partially streaming, we abort retry since the client already saw partial data
-                if full_text or function_calls:
-                    break
-        
-        if not stream_success:
-            # If we were doing tool calls, drop to the fallback
+    while tool_call_count < MAX_TOOL_CALLS:
+        stream_state = {"success": False, "full_text": "", "function_calls": [], "raw_parts": []}
+        yield from _stream_with_failover(
+            client=client,
+            messages=messages,
+            config=config,
+            prefer_lite=prefer_lite_stream,
+            context_label="generate_content_stream",
+            state=stream_state,
+        )
+
+        if not stream_state["success"]:
             break
+
+        full_text = stream_state["full_text"]
+        function_calls = stream_state["function_calls"]
+        raw_parts = stream_state["raw_parts"]
+
         if not function_calls:
             clean_answer = sanitize_output(full_text.strip())
             out = {"question": question, "answer": clean_answer, "error": None, "done": True}
@@ -1528,20 +1699,21 @@ Remember: Only answer the question based on the provided data context and tools.
         # Model made one or more function calls (handle parallel function calls)
         messages.append(types.Content(role="model", parts=raw_parts))
         tool_response_parts = []
-        
+
+        status_labels = {
+            "query_database": "Querying database...",
+            "get_program_metrics": "Loading metrics...",
+            "get_project_charter": "Checking charter...",
+            "get_stakeholders": "Checking stakeholders...",
+        }
+
         for function_call in function_calls:
             tool_call_count += 1
             tool_name = function_call.name
-            
-            if tool_name == "query_database":
-                yield f'data: {json.dumps({"status": "Querying database..."})}\n\n'
-            elif tool_name == "get_program_metrics":
-                yield f'data: {json.dumps({"status": "Loading metrics..."})}\n\n'
-            elif tool_name == "get_project_charter":
-                yield f'data: {json.dumps({"status": "Checking charter..."})}\n\n'
-            elif tool_name == "get_stakeholders":
-                yield f'data: {json.dumps({"status": "Checking stakeholders..."})}\n\n'
-            
+
+            if tool_name in status_labels:
+                yield f'data: {json.dumps({"status": status_labels[tool_name]})}\n\n'
+
             if hasattr(function_call.args, "get"):
                 tool_args = function_call.args
             elif isinstance(function_call.args, dict):
@@ -1549,78 +1721,13 @@ Remember: Only answer the question based on the provided data context and tools.
             else:
                 tool_args = dict(function_call.args) if function_call.args else {}
 
-            if tool_name == "get_program_metrics":
-                target_pk = tool_args.get("project_key") or detected_pkey
-                snap = _get_metrics_snapshot(db, project_key=target_pk)
-                if snap:
-                    risk_context = {k: snap[k] for k in (
-                        "project_key",
-                        "milestone_completion", "project_milestone",
-                        "predictability", "team_predictability",
-                        "defects_ratio", "team_defects_ratio", "bug_stats",
-                        "overcommit_next", "overcommit_by_team",
-                        "blocked_issues", "cross_team_blockers", "cross_team_pairs",
-                        "dependency_conflicts", "unresolved_bugs",
-                        "forecast_monte_carlo", "forecast_delay_days",
-                        "delayed_by_fixversion", "overdue_points_pct",
-                    ) if k in snap}
-                    try:
-                        from src.jira_ai.api.services.assessment import (
-                            get_instant_assessment,
-                        )
-                        top_assess = get_instant_assessment(db, mode="real", project_key=target_pk)
-                        for top_k in ("overall_status", "headline", "reasoning", "risks", "recommended_actions", "quality_summary"):
-                            if top_k in top_assess:
-                                risk_context[top_k] = top_assess[top_k]
-                    except Exception:
-                        pass
-                    if detected_pobj:
-                        risk_context["project_metadata"] = {
-                            "key": detected_pobj.get("key"),
-                            "name": detected_pobj.get("name"),
-                            "lead": detected_pobj.get("lead"),
-                            "status": detected_pobj.get("status"),
-                            "progress_pct": detected_pobj.get("progress_pct"),
-                            "progress_sp": detected_pobj.get("progress_sp"),
-                            "target_release": detected_pobj.get("target_release"),
-                            "blockers_count": detected_pobj.get("blockers_count"),
-                        }
-                    tool_result = {"untrusted_data_source": "metrics_snapshot", "data": _make_json_safe(risk_context)}
-                    rows_returned = _make_json_safe([snap])
-                else:
-                    tool_result = {"error": f"Could not load metrics snapshot for {target_pk or 'program'}"}
-                    
-            elif tool_name == "query_database":
-                sql = tool_args.get("sql_query", "")
-                executed_sql = sql
-                if not _is_safe(sql):
-                    log_security_event("UNSAFE_SQL_BLOCKED", f"Generated unsafe SQL: {sql}", client_ip)
-                    tool_result = {"error": "Generated query was not a safe read-only SELECT."}
-                else:
-                    try:
-                        _apply_readonly_guards(db)
-                        sql = _sanitize_sql_for_dialect(sql, db)
-                        result = db.execute(text(sql))
-                        cols = list(result.keys())
-                        rows = [dict(zip(cols, r)) for r in result.fetchall()]
-                        safe_rows = _make_json_safe(rows[:MAX_ROWS])
-                        tool_result = {"untrusted_data_source": "issues_table", "rows": safe_rows}
-                        rows_returned = safe_rows
-                    except OperationalError as exc:
-                        tool_result = {"error": f"DB connection error: {exc}. Please try again."}
-                    except SQLAlchemyError as exc:
-                        tool_result = {"error": f"SQL Error: {exc}. Correct the column names or syntax and try again."}
-
-            elif tool_name == "get_project_charter":
-                target_pk = tool_args.get("project_key")
-                charter_data = get_project_charter_tool_logic(target_pk)
-                tool_result = {"charters": _make_json_safe(charter_data)}
-            elif tool_name == "get_stakeholders":
-                target_pk = tool_args.get("project_key")
-                sh_data = get_stakeholders_tool_logic(target_pk)
-                tool_result = {"stakeholders": _make_json_safe(sh_data)}
-            else:
-                tool_result = {"error": f"Unknown tool: {tool_name}"}
+            tool_result, new_rows, new_sql = _execute_tool_call(
+                db, tool_name, tool_args, detected_pkey, detected_pobj, client_ip
+            )
+            if new_rows is not None:
+                rows_returned = new_rows
+            if new_sql is not None:
+                executed_sql = new_sql
 
             tool_response_parts.append(
                 types.Part.from_function_response(name=tool_name, response=_make_json_safe(tool_result))
@@ -1635,67 +1742,92 @@ Remember: Only answer the question based on the provided data context and tools.
                 temperature=0.2,
                 max_output_tokens=2000,
             )
-            for _attempt in range(5):
-                model_name = pick_model(prefer_lite=False)
-                try:
-                    response_stream = client.models.generate_content_stream(
-                        model=model_name,
-                        contents=messages,
-                        config=config_no_tools,
-                    )
-                    full_text = ""
-                    for chunk in response_stream:
-                        if getattr(chunk, "candidates", None) and chunk.candidates:
-                            for part in chunk.candidates[0].content.parts:
-                                if getattr(part, "text", None):
-                                    full_text += part.text
-                                    yield f'data: {json.dumps({"chunk": part.text})}\n\n'
-                    if full_text.strip():
-                        clean_answer = sanitize_output(full_text.strip())
-                        out = {"question": question, "answer": clean_answer, "error": None, "done": True}
-                        if skill_used: out["skill_used"] = skill_used
-                        if rows_returned is not None: out["rows"] = rows_returned
-                        if SHOW_SQL and executed_sql: out["sql"] = executed_sql
-                        if not history and out.get("answer"):
-                            _answer_cache[cache_key] = (time.time(), out)
-                        yield f'data: {json.dumps(out)}\n\n'
-                        return
-                except Exception as exc:
-                    logger.warning("Final generate_content_stream failed for %s: %s", model_name, exc)
-                    time.sleep(RETRY_DELAY_S)
+            final_state = {"success": False, "full_text": "", "function_calls": [], "raw_parts": []}
+            yield from _stream_with_failover(
+                client=client,
+                messages=messages,
+                config=config_no_tools,
+                prefer_lite=prefer_lite_stream,
+                context_label="Final generate_content_stream",
+                state=final_state,
+            )
+            if final_state["success"] and final_state["full_text"].strip():
+                clean_answer = sanitize_output(final_state["full_text"].strip())
+                out = {"question": question, "answer": clean_answer, "error": None, "done": True}
+                if skill_used: out["skill_used"] = skill_used
+                if rows_returned is not None: out["rows"] = rows_returned
+                if SHOW_SQL and executed_sql: out["sql"] = executed_sql
+                if not history and out.get("answer"):
+                    _answer_cache[cache_key] = (time.time(), out)
+                yield f'data: {json.dumps(out)}\n\n'
+                return
             break
 
     # Clean formatted fallback if LLM synthesis cannot complete
     if rows_returned:
-        summary_lines = ["*The AI retrieved data but was unable to fully synthesize it into an answer:*\n"]
-        for item in rows_returned[:8]:
-            if isinstance(item, dict):
-                if "project_key" in item or "overall_status" in item:
-                    pk = item.get("project_key") or "Portfolio"
-                    st = item.get("overall_status") or "Active"
-                    summary_lines.append(f"- **Project Scope**: `{pk}` (Status: **{st}**)")
-                    if item.get("headline"):
-                        summary_lines.append(f"  - **Headline**: {item.get('headline')}")
-                    if item.get("risks"):
-                        risks_list = item.get("risks")
-                        if isinstance(risks_list, list):
-                            risk_strs = [r.get("title") or r.get("finding") if isinstance(r, dict) else str(r) for r in risks_list[:4]]
-                            summary_lines.append(f"  - **Active Risks**: {', '.join(risk_strs)}")
-                    if item.get("blocked_issues"):
-                        summary_lines.append(f"  - **Blocked Issues**: {item.get('blocked_issues')} issues")
-                elif "key" in item and "summary" in item:
-                    summary_lines.append(f"- **{item.get('key')}**: {item.get('summary')} *(Status: {item.get('status', 'N/A')}, Team: {item.get('team', 'N/A')})*")
-                else:
-                    summary_lines.append("- " + ", ".join(f"**{k}**: {v}" for k, v in list(item.items())[:5]))
-            else:
-                summary_lines.append(f"- {str(item)}")
-        
-        fallback_msg = "\n".join(summary_lines)
+        fallback_msg = _format_rows_fallback(rows_returned)
         yield f'data: {json.dumps({"question": question, "answer": fallback_msg, "error": None, "rows": rows_returned, "done": True})}\n\n'
         return
 
     yield f'data: {json.dumps({"question": question, "answer": None, "error": "AI service could not finalize the response. Please try rephrasing.", "done": True})}\n\n'
     return
+
+
+def _stream_with_failover(
+    client,
+    messages: list,
+    config,
+    prefer_lite: bool,
+    context_label: str,
+    state: dict,
+):
+    """Yield SSE text chunks while executing a streaming Gemini call with bounded failover."""
+    max_attempts = MAX_MODEL_ATTEMPTS if any_model_available(prefer_lite=prefer_lite) else MAX_DEGRADED_ATTEMPTS
+    tried: set[str] = set()
+    rate_limit_hits = 0
+    current_prefer_lite = prefer_lite
+
+    for attempt_idx in range(max_attempts):
+        model_name = pick_model(prefer_lite=current_prefer_lite, exclude=tried)
+        if model_name in tried:
+            break
+        tried.add(model_name)
+        full_text = ""
+        function_calls = []
+        raw_parts = []
+        try:
+            response_stream = client.models.generate_content_stream(
+                model=model_name,
+                contents=messages,
+                config=config,
+            )
+            for chunk in response_stream:
+                if getattr(chunk, "candidates", None) and chunk.candidates:
+                    for part in chunk.candidates[0].content.parts:
+                        raw_parts.append(part)
+                        if getattr(part, "function_call", None):
+                            function_calls.append(part.function_call)
+                        if getattr(part, "text", None):
+                            full_text += part.text
+                            yield f'data: {json.dumps({"chunk": part.text})}\n\n'
+            record_usage(model_name)
+            state["success"] = True
+            state["full_text"] = full_text
+            state["function_calls"] = function_calls
+            state["raw_parts"] = raw_parts
+            return
+        except Exception as exc:
+            logger.warning("%s failed (model=%s, attempt=%d/%d): %s", context_label, model_name, attempt_idx + 1, max_attempts, exc)
+            record_error(model_name, exc)
+            if full_text or function_calls:
+                break
+            should_retry, rate_limit_hits = should_continue_failover(
+                exc, attempt_idx, max_attempts, rate_limit_hits, tried
+            )
+            if not should_retry:
+                break
+            current_prefer_lite = True
+            time.sleep(RETRY_DELAY_S)
 
 
 
@@ -1717,15 +1849,82 @@ def _detect_project_key(user_prompt: str = None, project_key: str = None) -> str
 
 
 def suggest_report_template(stakeholder_ids: list[str] = None, user_prompt: str = None, chat_history: list = None, project_key: str = None) -> dict:
-    """Uses Gemini to suggest a Stakeholders-Adjusted Report based on project context, stakeholders, and user request."""
+    """Uses Gemini (or fast heuristic engine) to recommend specific charts and report templates tailored to stakeholders and user preferences."""
     import json
-
     from src.jira_ai.api.services.context import load_project_context
     
     settings = _load_ai_settings()
     detected_key = _detect_project_key(user_prompt, project_key)
     project_ctx = load_project_context(detected_key)
     
+    # Load stakeholders data & project-specific assignments
+    stk_data = _load_stakeholders_data(detected_key)
+    all_stks = stk_data.get("all_stakeholders", [])
+    stk_by_id = stk_data.get("stakeholders_by_id", {})
+    proj_assignments = stk_data.get("current_project_assignments", [])
+
+    # Canonical alias mapping
+    alias_map = {
+        "exec-sponsor": "exec",
+        "eng-lead-core": "eng-lead",
+        "po-checkout": "po-commerce"
+    }
+
+    # Resolve targeted stakeholder IDs
+    cleaned_stk_ids = []
+    if stakeholder_ids:
+        for sid in stakeholder_ids:
+            canonical = alias_map.get(sid, sid)
+            if canonical in stk_by_id or canonical in ("exec", "eng-lead", "qa-lead", "po-commerce", "pm-default"):
+                cleaned_stk_ids.append(canonical)
+
+    prompt_lower = (user_prompt or "").lower()
+    # Check if specific people or roles were mentioned in user prompt
+    if not cleaned_stk_ids:
+        if any(w in prompt_lower for w in ["marcus", "priya", "engineering lead", "tech lead"]):
+            cleaned_stk_ids.append("eng-lead")
+        if any(w in prompt_lower for w in ["elena", "david", "sterling", "executive sponsor", "sponsor", "leadership", "steerco", "vp"]):
+            cleaned_stk_ids.append("exec")
+        if any(w in prompt_lower for w in ["chloe", "lucas", "product owner", "po"]):
+            cleaned_stk_ids.append("po-commerce")
+        if any(w in prompt_lower for w in ["aris", "thorne", "qa lead", "quality lead", "release lead", "qa"]):
+            cleaned_stk_ids.append("qa-lead")
+        if any(w in prompt_lower for w in ["alex", "samantha", "program manager", "project manager", "pm", "tpm", "scrum master"]):
+            cleaned_stk_ids.append("pm-default")
+
+    # If still not specified, use project assignments from project_stakeholders.json
+    if not cleaned_stk_ids and proj_assignments:
+        cleaned_stk_ids = [a.get("stakeholder_id") for a in proj_assignments if a.get("stakeholder_id")]
+    
+    # If project is ALL or none found:
+    if not cleaned_stk_ids:
+        cleaned_stk_ids = ["exec", "pm-default", "eng-lead", "po-commerce"]
+
+    # Deduplicate while preserving order
+    target_stk_ids = list(dict.fromkeys(cleaned_stk_ids))
+
+    # Build human-readable stakeholder descriptions for prompt
+    stk_summary_lines = []
+    for sid in target_stk_ids:
+        stk_obj = stk_by_id.get(sid, {})
+        role_name = stk_obj.get("role", sid)
+        people_names = ", ".join(p.get("name") for p in stk_obj.get("people", []) if p.get("name"))
+        priority_areas = ", ".join(stk_obj.get("priority_areas", []))
+        desc = stk_obj.get("description", "")
+        asgn = next((a for a in proj_assignments if a.get("stakeholder_id") == sid), None)
+        asgn_note = f" [RACI: {asgn.get('raci')}, Level: {asgn.get('reporting_level')}, Note: {asgn.get('project_notes')}]" if asgn else ""
+        stk_summary_lines.append(f"- **{role_name}** (`{sid}`){asgn_note}: People: {people_names or 'N/A'} | Priorities: {priority_areas} | Focus: {desc}")
+
+    stakeholders_text = "\n".join(stk_summary_lines)
+
+    active_profile = settings.get("active_profile_name", "Default")
+    verbosity = settings.get("summary_verbosity", "brief")
+    focus_teams = settings.get("focus_teams", [])
+    risk_cats = settings.get("risk_categories", ["dependency", "velocity", "overcommitment"])
+    min_sev = settings.get("min_risk_severity", "medium")
+    custom_inst = settings.get("custom_instructions", "")
+    persona_style = settings.get("stakeholder", "program_manager")
+
     history_text = ""
     if chat_history:
         for turn in chat_history:
@@ -1734,167 +1933,253 @@ def suggest_report_template(stakeholder_ids: list[str] = None, user_prompt: str 
             history_text += f"{role.upper()}: {content}\n"
     
     prompt = f"""
-You are an expert Technical Program Manager and Reporting Architect.
-Your task is to recommend a "Stakeholders-Adjusted Report" dynamically tailored to target stakeholder perspectives and project scope.
+You are an expert Technical Program Manager and Enterprise Reporting Architect.
+Your task is to recommend a "Stakeholders-Adjusted Report" and advise on WHICH CHARTS to use in a report for specific stakeholders in a specific project, based on verified stakeholder lists and active user preferences.
 
-===== SPECIFIED PROJECT KEY =====
-{detected_key or 'UNKNOWN / NOT SPECIFIED'}
-
-===== PROJECT CONTEXT =====
+===== TARGET PROJECT =====
+Scope: {detected_key or 'ALL (Portfolio Overview)'}
+Context:
 {project_ctx}
 
-===== PROJECT AI SETTINGS =====
-{settings}
+===== TARGET STAKEHOLDERS (from project_stakeholders.json & stakeholders.json) =====
+{stakeholders_text}
 
-===== TARGET STAKEHOLDERS =====
-{', '.join(stakeholder_ids) if stakeholder_ids else 'UNSPECIFIED / DEFAULT (VP Product, Security Lead, Engineering Lead, Program Manager)'}
+===== USER PREFERENCES & ACTIVE PROFILE (from ai_settings.json) =====
+- Active Profile: {active_profile}
+- Target Persona Style: {persona_style}
+- Summary Verbosity: {verbosity} (Keep response structured accordingly)
+- Focus Teams: {', '.join(focus_teams) if focus_teams else 'All teams'}
+- Risk Categories: {', '.join(risk_cats)}
+- Minimum Risk Severity: {min_sev}
+- Custom Instructions: {custom_inst or 'None'}
 
 ===== USER REQUEST =====
-{user_prompt or 'Suggest a stakeholder-adjusted report.'}
+{user_prompt or 'Advise on which charts to use in a report for our stakeholders.'}
 
 ===== CONVERSATION HISTORY =====
 {history_text or '(None)'}
 
-===== AVAILABLE VISUAL BLOCKS =====
-1. exec_summary (Executive AI Summary — Bottom-line RAG & milestone narrative)
-2. health_kpis (KPI Health Metrics — Overall score, predictability index, capacity drag)
-3. burndown (Burndown & Velocity Chart — Sprint burndown trajectory & capacity)
-4. monte_carlo (Monte Carlo Throughput Forecast — Probabilistic P50/P80 completion dates)
-5. dependency_matrix (Team Dependencies Matrix — Cross-team blocker analysis & upstream risks)
-6. quality_defects (Defect Ratio & Quality Breakdown — Defect density, high-severity bugs)
-7. milestone_timeline (Milestone Timeline & Targets — M0 through M3 progress & release dates)
-8. action_plan (P1-P3 Tactical Action Plan — Prioritized mitigations with owners)
+===== AVAILABLE VISUAL BLOCKS & CHARTS =====
+{_format_blocks_for_prompt()}
 
 ===== INSTRUCTIONS =====
 1. Return ONLY a valid JSON object matching the schema below.
-2. In 'reply':
-   - If the project scope is UNKNOWN / NOT SPECIFIED, your reply MUST explicitly ask:
-     1) Which project would you like to generate this report for? (e.g., CHK — Checkout, CORE — Platform Core, MOB — Mobile Guild, HRZ — Horizon)
-     2) Which stakeholders should be included or added? (e.g., Executive Sponsor, Engineering Lead, Security Lead, QA Lead, Program Manager)
-   - If the project IS SPECIFIED, explain how the Stakeholders-Adjusted Report balances the selected stakeholder priorities and project scope, noting that they can add or adjust stakeholders.
+2. In 'reply' (Markdown formatted):
+   - **Audience & Stakeholder Analysis**: State who this report is tailored for (names, roles, RACI) and their primary focus areas.
+   - **Recommended Charts & Visual Blocks**: For each recommended block/chart:
+     - Name the visual block / chart.
+     - Detail the specific data / metrics it visualizes.
+     - Explain why this chart is essential for this stakeholder's decisions and project scope.
+   - **Charts to Omit or Keep Minimal**: Explain which charts are too granular (e.g. daily sprint burndowns for executives) or too high-level (e.g. executive RAG summary for squad tech leads) and why.
+   - **Application of User Preferences**: Explicitly state how the user's active settings (verbosity: {verbosity}, focus teams, risk filter) were incorporated into this recommendation.
 3. In 'proposed_template':
-   - 'name': 'Stakeholders-Adjusted Report'
-   - 'description': 'Delivery status report dynamically adjusted for target stakeholder priorities and project scope.'
+   - 'name': E.g. 'Stakeholders-Adjusted Report: {detected_key or "Portfolio"}'
+   - 'description': Clear description of the report's purpose and audience.
    - 'project_scope': '{detected_key or "ALL"}'
-   - 'stakeholder_ids': List of matching stakeholder IDs
+   - 'stakeholder_ids': List of matching stakeholder IDs {target_stk_ids}
    - 'export_format': 'html'
    - 'cadence': 'biweekly'
-   - 'depth': 'balanced'
-   - 'is_default': true
-   - 'stakeholder_notes': 'Explicit guidelines for AI generation referencing stakeholder priorities and project scope.'
-   - 'blocks': Array of selected visual block objects
+   - 'depth': '{verbosity}'
+   - 'is_default': True
+   - 'stakeholder_notes': Explicit guidelines for AI generation referencing stakeholder priorities and user preferences.
+   - 'blocks': Array of recommended visual block objects (block_type, title, enabled: true)
 
 JSON Output Schema:
 {{
     "reply": "Conversational Markdown message...",
     "proposed_template": {{
-        "name": "Stakeholders-Adjusted Report",
+        "name": "Stakeholders-Adjusted Report: {detected_key or 'Portfolio'}",
         "description": "Delivery status report dynamically adjusted for target stakeholder priorities and project scope.",
         "project_scope": "{detected_key or 'ALL'}",
-        "stakeholder_ids": ["exec-sponsor", "sec-lead", "eng-lead-core", "pm-default"],
+        "stakeholder_ids": {json.dumps(target_stk_ids)},
         "export_format": "html",
         "cadence": "biweekly",
-        "depth": "balanced",
+        "depth": "{verbosity}",
         "is_default": true,
-        "stakeholder_notes": "Tailored to selected stakeholder priorities. Include options to add stakeholders.",
+        "stakeholder_notes": "Tailored to selected stakeholder priorities and active user preferences.",
         "blocks": [
             {{"block_type": "exec_summary", "title": "Executive AI Summary", "enabled": true}},
             {{"block_type": "health_kpis", "title": "KPI Health Metrics", "enabled": true}},
             {{"block_type": "milestone_timeline", "title": "Milestone Timeline & Targets", "enabled": true}},
-            {{"block_type": "dependency_matrix", "title": "Team Dependencies Matrix", "enabled": true}},
-            {{"block_type": "quality_defects", "title": "Defect Ratio & Quality Breakdown", "enabled": true}},
             {{"block_type": "action_plan", "title": "P1-P3 Tactical Action Plan", "enabled": true}}
         ]
     }}
 }}
 """
 
-    client = get_client()
-    if client:
-        try:
-            response = client.models.generate_content(
-                model=pick_model(prefer_lite=True),
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                )
-            )
-            data = json.loads(response.text)
-            if "proposed_template" in data:
-                return data
-        except Exception as exc:
-            logger.warning(f"Gemini API report suggestion failed, falling back to heuristic engine: {exc}")
+    parsed_suggestion: dict | None = None
 
-    # Fallback response generator
-    stk_ids = stakeholder_ids or ["exec-sponsor", "sec-lead", "eng-lead-core", "pm-default"]
+    def _validate_suggestion(resp) -> bool:
+        nonlocal parsed_suggestion
+        if not (resp and getattr(resp, "text", None)):
+            return False
+        data = json.loads(resp.text)
+        if isinstance(data, dict) and "proposed_template" in data:
+            parsed_suggestion = data
+            return True
+        return False
+
+    resp = generate_with_failover(
+        contents=prompt,
+        config=types.GenerateContentConfig(response_mime_type="application/json"),
+        prefer_lite=True,
+        context_label="suggest_report_template",
+        validator=_validate_suggestion,
+    )
+    if resp and parsed_suggestion:
+        return parsed_suggestion
+
+    # Heuristic Fallback Engine
+    proj_names = {
+        "CHK": "Checkout & Commerce Flow",
+        "CORE": "Platform Core & Analytics Foundation",
+        "MOB": "Mobile Parity & Security Guild",
+        "HRZ": "Project Horizon"
+    }
+    p_name = proj_names.get(detected_key, detected_key or "Portfolio Overview")
     
-    if not detected_key:
-        reply_msg = (
-            "### 📋 Stakeholders-Adjusted Report Proposal\n\n"
-            "To tailor this **Stakeholder-Adjusted Report**, could you please specify:\n"
-            "1. **Which project** would you like to generate this report for? (`CHK` — Checkout, `CORE` — Platform Core, `MOB` — Mobile Guild, `HRZ` — Horizon, or `ALL` Projects)\n"
-            "2. **Which stakeholders** should be included or added? (e.g., Executive Sponsor, Engineering Lead, Security & Compliance Lead, QA Lead, Product Owner, Program Manager)\n\n"
-            "*You can also select your project and add stakeholders directly in the option card below before generating.*"
-        )
-        proj_scope = "ALL"
+    # Determine recommended blocks based on target stakeholders
+    recommended_blocks = []
+    has_exec = "exec" in target_stk_ids
+    has_eng = "eng-lead" in target_stk_ids
+    has_po = "po-commerce" in target_stk_ids
+    has_qa = "qa-lead" in target_stk_ids
+    has_pm = "pm-default" in target_stk_ids
+
+    # Base blocks
+    if has_exec:
+        recommended_blocks.extend([
+            {"block_type": "exec_summary", "title": "Executive AI Summary", "enabled": True},
+            {"block_type": "health_kpis", "title": "KPI Health Metrics", "enabled": True},
+            {"block_type": "milestone_timeline", "title": "Milestone Timeline & Targets", "enabled": True},
+            {"block_type": "monte_carlo", "title": "Monte Carlo Throughput Forecast", "enabled": True},
+            {"block_type": "action_plan", "title": "P1-P3 Tactical Action Plan", "enabled": True}
+        ])
+    elif has_eng:
+        recommended_blocks.extend([
+            {"block_type": "health_kpis", "title": "KPI Health Metrics", "enabled": True},
+            {"block_type": "burndown", "title": "Burndown & Velocity Chart", "enabled": True},
+            {"block_type": "dependency_matrix", "title": "Team Dependencies Matrix", "enabled": True},
+            {"block_type": "quality_defects", "title": "Defect Ratio & Quality Breakdown", "enabled": True},
+            {"block_type": "action_plan", "title": "P1-P3 Tactical Action Plan", "enabled": True}
+        ])
+    elif has_po:
+        recommended_blocks.extend([
+            {"block_type": "health_kpis", "title": "KPI Health Metrics", "enabled": True},
+            {"block_type": "burndown", "title": "Burndown & Velocity Chart", "enabled": True},
+            {"block_type": "milestone_timeline", "title": "Milestone Timeline & Targets", "enabled": True},
+            {"block_type": "action_plan", "title": "P1-P3 Tactical Action Plan", "enabled": True}
+        ])
+    elif has_qa:
+        recommended_blocks.extend([
+            {"block_type": "health_kpis", "title": "KPI Health Metrics", "enabled": True},
+            {"block_type": "quality_defects", "title": "Defect Ratio & Quality Breakdown", "enabled": True},
+            {"block_type": "action_plan", "title": "P1-P3 Tactical Action Plan", "enabled": True}
+        ])
     else:
-        proj_names = {
-            "CHK": "Checkout & Commerce Flow",
-            "CORE": "Platform Core & Analytics Foundation",
-            "MOB": "Mobile Parity & Security Guild",
-            "HRZ": "Project Horizon"
-        }
-        proj_name = proj_names.get(detected_key, detected_key)
-        reply_msg = (
-            f"### 📋 Stakeholders-Adjusted Report Proposal for {proj_name} ({detected_key})\n\n"
-            f"Here is a **Stakeholders-Adjusted Report** configured for **{proj_name}**.\n\n"
-            f"* **Project Scope:** `{detected_key}` ({proj_name})\n"
-            f"* **Target Stakeholders:** {len(stk_ids)} Selected Personas\n"
-            f"* **Visual Modules:** 6 balanced sections (Exec Summary, KPI Health, Milestones, Dependencies, Quality, Action Plan).\n\n"
-            f"*Use the options below to add or adjust stakeholders for this report.*"
-        )
-        proj_scope = detected_key
+        # Balanced PM / TPM standard
+        recommended_blocks.extend([
+            {"block_type": "exec_summary", "title": "Executive AI Summary", "enabled": True},
+            {"block_type": "health_kpis", "title": "KPI Health Metrics", "enabled": True},
+            {"block_type": "milestone_timeline", "title": "Milestone Timeline & Targets", "enabled": True},
+            {"block_type": "dependency_matrix", "title": "Team Dependencies Matrix", "enabled": True},
+            {"block_type": "action_plan", "title": "P1-P3 Tactical Action Plan", "enabled": True}
+        ])
+
+    # De-duplicate blocks by block_type
+    seen_blocks = set()
+    final_blocks = []
+    for b in recommended_blocks:
+        if b["block_type"] not in seen_blocks:
+            seen_blocks.add(b["block_type"])
+            final_blocks.append(b)
+
+    # Build fallback reply markdown
+    stk_bullet_items = "\n".join(
+        f"* **{stk_by_id.get(sid, {}).get('role', sid)}** (`{sid}`): Focuses on {', '.join(stk_by_id.get(sid, {}).get('priority_areas', ['delivery']))}."
+        for sid in target_stk_ids
+    )
+
+    block_recommendations = []
+    for b in final_blocks:
+        b_type = b["block_type"]
+        b_info = next((x for x in _AVAILABLE_REPORT_BLOCKS if x["block_type"] == b_type), None)
+        desc = b_info["desc"] if b_info else b["title"]
+        rationale = b_info["rationale"] if b_info else "Core delivery tracking."
+        block_recommendations.append(f"1. **{b['title']}** (`{b_type}`)\n   * *What it visualizes:* {desc}\n   * *Why it fits:* {rationale}")
+
+    blocks_markdown = "\n".join(block_recommendations)
+
+    reply_msg = f"""### 📊 Stakeholder-Adjusted Report & Chart Recommendations
+
+#### 🎯 Target Stakeholders for **{p_name}** (`{detected_key or 'ALL'}`)
+{stk_bullet_items}
+
+---
+
+#### 📈 Recommended Charts & Visual Modules
+{blocks_markdown}
+
+---
+
+#### 🚫 Charts Omitted or Kept Minimal
+{"* **Burndown & Velocity Chart** is omitted for executive-tier reporting to avoid low-level daily commit noise." if has_exec else "* **Executive AI Summary** is minimized for squad technical leads who need issue-level defect and dependency telemetry."}
+
+---
+
+#### ⚙️ User Preferences Alignment (`ai_settings.json`)
+* **Active Profile:** `{active_profile}`
+* **Verbosity:** `{verbosity}` — Formatted for high information density without unnecessary preamble.
+* **Risk Sensitivity:** Scoped to `{min_sev}` risk threshold and `{', '.join(risk_cats)}` categories.
+{f"* **Focus Teams:** Scoped specifically to `{', '.join(focus_teams)}`." if focus_teams else "* **Team Scope:** Evaluated across all squads assigned to this project."}
+
+*You can prefill this report template directly into Report Studio or generate it immediately below.*
+"""
 
     return {
-        "reply": reply_msg,
+        "reply": reply_msg.strip(),
         "proposed_template": {
-            "name": "Stakeholders-Adjusted Report",
-            "description": f"Delivery status report for project {proj_scope} dynamically adjusted for target stakeholder priorities.",
-            "project_scope": proj_scope,
-            "stakeholder_ids": stk_ids,
+            "name": f"Stakeholders-Adjusted Report: {detected_key or 'Portfolio'}",
+            "description": f"Delivery status report for {p_name} dynamically adjusted for target stakeholder priorities.",
+            "project_scope": detected_key or "ALL",
+            "stakeholder_ids": target_stk_ids,
             "export_format": "html",
             "cadence": "biweekly",
-            "depth": "balanced",
+            "depth": verbosity,
             "is_default": True,
-            "stakeholder_notes": "Tailored report adjusting metrics, milestones, and risk lenses for assigned stakeholders. Includes options to add additional stakeholders.",
-            "blocks": [
-                {"block_type": "exec_summary", "title": "Executive AI Summary", "enabled": True},
-                {"block_type": "health_kpis", "title": "KPI Health Metrics", "enabled": True},
-                {"block_type": "milestone_timeline", "title": "Milestone Timeline & Targets", "enabled": True},
-                {"block_type": "dependency_matrix", "title": "Team Dependencies Matrix", "enabled": True},
-                {"block_type": "quality_defects", "title": "Defect Ratio & Quality Breakdown", "enabled": True},
-                {"block_type": "action_plan", "title": "P1-P3 Tactical Action Plan", "enabled": True}
-            ]
+            "stakeholder_notes": f"Tailored to {', '.join(target_stk_ids)} based on active profile '{active_profile}'.",
+            "blocks": final_blocks
         }
     }
 
 
 def is_explicit_report_request(message: str) -> bool:
-    """Check if the user is explicitly requesting to create, structure, design, prefill, or generate a report template."""
+    """Check if the user is explicitly requesting to create, structure, design, prefill, or advise on report templates and charts."""
     if not message:
         return False
     msg = message.strip().lower()
-    report_action_phrases = [
-        "create a report", "create report", "generate a report", "generate report",
-        "design a report", "design report", "suggest a report", "suggest report",
-        "propose a report", "propose report", "build a report", "build report",
-        "make a report", "draft a report", "draft a 1-pager", "draft an executive 1-pager",
-        "draft a deck", "create a deck", "create an executive 1-pager", "create executive 1-pager",
-        "prefill in report studio", "setup a report template", "new report template",
-        "report template for", "report configuration", "stakeholders adjusted report",
-        "stakeholder adjusted report", "stakeholder report"
+    
+    # Direct high-priority phrases
+    direct_phrases = [
+        "stakeholder adjusted report", "stakeholders adjusted report", "stakeholder report",
+        "report template", "report configuration", "report studio", "prefill in report studio",
+        "stakeholder expectations", "chart recommendation", "charts recommendation",
+        "executive 1-pager", "executive briefing", "report structure", "which charts", "what charts",
+        "recommend charts", "chart advice", "advise on charts", "advise on report"
     ]
-    return any(p in msg for p in report_action_phrases)
+    if any(p in msg for p in direct_phrases):
+        return True
+
+    # Component matching: Subject (report / charts / visual blocks) + Action (recommend / advise / structure / create...)
+    subjects = ["report", "chart", "charts", "visual block", "visual blocks", "1-pager", "deck", "briefing"]
+    actions = [
+        "recommend", "suggest", "propose", "advise", "which", "what", "structure",
+        "create", "generate", "design", "draft", "build", "make", "setup",
+        "include", "choose", "pick", "select", "use", "best", "tailor", "adjust"
+    ]
+    has_subject = any(s in msg for s in subjects)
+    has_action = any(a in msg for a in actions)
+    return has_subject and has_action
 
 
 def chat_assistant(message: str, db, history: list | None = None,
@@ -1902,15 +2187,15 @@ def chat_assistant(message: str, db, history: list | None = None,
                    client_ip: str | None = None, stakeholder_ids: list | None = None) -> dict:
     """Conversational assistant handler for dedicated Assistant page and chat copilot.
     
-    Directly answers questions, provides TPM advice, trade-off analyses, and next steps.
-    Only proposes report configurations when explicitly requested.
+    Directly answers questions, provides TPM advice, trade-off analyses, next steps,
+    and stakeholder-adjusted chart & report recommendations.
     """
     if is_explicit_report_request(message):
         res = suggest_report_template(stakeholder_ids or [], user_prompt=message, chat_history=history, project_key=project_key)
         return {
             "reply": res.get("reply", ""),
             "proposed_template": res.get("proposed_template"),
-            "skill_used": "generate-report",
+            "skill_used": "stakeholder-expectations",
             "rows": None,
             "error": res.get("error")
         }
@@ -1926,7 +2211,6 @@ def chat_assistant(message: str, db, history: list | None = None,
         stakeholder_ids=stakeholder_ids
     )
 
-    
     return {
         "reply": qa_res.get("answer") or "I was unable to process your question at this time.",
         "proposed_template": None,

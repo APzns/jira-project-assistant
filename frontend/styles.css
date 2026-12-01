@@ -601,6 +601,11 @@ body {
 .data-freshness { color: var(--text-dim); font-size: 13px; white-space: nowrap; }
 .topbar-right { display: flex; align-items: center; gap: 20px; }
 .topbar-right .data-freshness { padding-left: 20px; border-left: 1px solid var(--border); }
+.user-chip { display: inline-flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; font-weight: 600; white-space: nowrap; }
+.user-chip[hidden], .btn-logout[hidden] { display: none; }
+.user-chip .user-role { padding: 2px 8px; border-radius: 10px; border: 1px solid var(--border); color: var(--text-dim); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+.btn-logout { background: transparent; border: 1px solid var(--border); color: var(--text-dim); padding: 5px 12px; border-radius: 16px; font-size: 12px; font-weight: 600; cursor: pointer; transition: all 0.2s ease; }
+.btn-logout:hover { color: var(--text); border-color: var(--accent); }
 
 /* tabs */
 .tabs {

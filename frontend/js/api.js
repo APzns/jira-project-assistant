@@ -2,15 +2,22 @@
 
 import { API_BASE } from "./state.js";
 
-// Credentials are handled by the browser's native Basic Auth challenge.
-// On the first 401 response, the browser prompts the user and caches
-// the credentials for the session — no hardcoded passwords in source.
+// Authentication uses an HttpOnly session cookie set by POST /auth/login. The browser attaches
+// it automatically to same-origin requests, so no credentials are stored or sent from JS.
+// A 401 means the session is missing/expired: send the user to the login page.
+
+function redirectToLogin() {
+  if (location.pathname === "/login") return;
+  const next = location.pathname + location.search + location.hash;
+  location.assign("/login?next=" + encodeURIComponent(next));
+}
 
 export async function fetchWithTimeout(url, options = {}, timeoutMs = 45000) {
   const controller = new AbortController();
   const id = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, { credentials: "same-origin", ...options, headers: { ...(options.headers || {}) }, signal: controller.signal });
+    if (response.status === 401) redirectToLogin();
     return response;
   } catch (error) {
     if (error.name === 'AbortError') {
@@ -74,6 +81,14 @@ export async function postAsk(question) {
 
 export async function fetchCurrentUser() {
   const resp = await fetchWithTimeout(`${API_BASE}/me`, {}, 15000);
-  if (!resp.ok) return { username: "demo" };
+  if (!resp.ok) return null;
   return await resp.json();
+}
+
+export async function logout() {
+  try {
+    await fetchWithTimeout(`${API_BASE}/auth/logout`, { method: "POST" }, 15000);
+  } finally {
+    location.assign("/login");
+  }
 }
